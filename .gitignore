@@ -1,0 +1,14 @@
+# Binaries and build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Local environment overrides
+.env
+.env.local
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
