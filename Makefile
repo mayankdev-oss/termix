@@ -1,4 +1,4 @@
-.PHONY: all fmt fmt-check vet test check build build-cli
+.PHONY: all fmt fmt-check vet test check build build-cli db-up db-down
 
 all: check build
 
@@ -28,3 +28,9 @@ build:
 
 build-cli:
 	CGO_ENABLED=0 go build -o bin/termix ./cmd/termix
+
+db-up:
+	docker compose up -d --wait
+
+db-down:
+	docker compose down
