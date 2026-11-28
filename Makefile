@@ -1,4 +1,4 @@
-.PHONY: all fmt fmt-check vet test check build build-cli db-up db-down
+.PHONY: all fmt fmt-check vet test check build build-cli db-up db-down sqlc
 
 all: check build
 
@@ -34,3 +34,6 @@ db-up:
 
 db-down:
 	docker compose down
+
+sqlc:
+	sqlc generate
