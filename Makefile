@@ -22,8 +22,7 @@ test:
 check: fmt-check vet test
 
 build:
-	go build ./cmd/server
-	go build ./cmd/benchmark
+	go build -o bin/termix-server ./cmd/server
 	$(MAKE) build-cli
 
 build-cli:
