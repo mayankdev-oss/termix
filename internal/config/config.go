@@ -5,16 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
 
-const minJWTSecretBytes = 32
+const (
+	minJWTSecretBytes     = 32
+	defaultAccessTokenTTL = 7 * 24 * time.Hour
+)
 
 // LookupFunc resolves environment variable values by key, matching os.LookupEnv.
 type LookupFunc func(key string) (string, bool)
@@ -25,10 +26,7 @@ type Config struct {
 	DatabaseURL     string
 	JWTSecret       string
 	AccessTokenTTL  time.Duration
-	RefreshTokenTTL time.Duration
 	AllowedOrigins  []string
-	RateLimitRPS    float64
-	RateLimitBurst  int
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 }
@@ -46,11 +44,8 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		HTTPAddr:        envString(lookup, "TERMIX_HTTP_ADDR", ":8080"),
 		DatabaseURL:     envString(lookup, "TERMIX_DATABASE_URL", ""),
 		JWTSecret:       envString(lookup, "TERMIX_JWT_SECRET", ""),
-		AccessTokenTTL:  envDuration(lookup, "TERMIX_ACCESS_TOKEN_TTL", 15*time.Minute, &errs),
-		RefreshTokenTTL: envDuration(lookup, "TERMIX_REFRESH_TOKEN_TTL", 7*24*time.Hour, &errs),
+		AccessTokenTTL:  envDuration(lookup, "TERMIX_ACCESS_TOKEN_TTL", defaultAccessTokenTTL, &errs),
 		AllowedOrigins:  envCSV(lookup, "TERMIX_ALLOWED_ORIGINS"),
-		RateLimitRPS:    envFloat(lookup, "TERMIX_RATE_LIMIT_RPS", 10, &errs),
-		RateLimitBurst:  envInt(lookup, "TERMIX_RATE_LIMIT_BURST", 20, &errs),
 		LogLevel:        envLogLevel(lookup, "TERMIX_LOG_LEVEL", slog.LevelInfo, &errs),
 		ShutdownTimeout: envDuration(lookup, "TERMIX_SHUTDOWN_TIMEOUT", 10*time.Second, &errs),
 	}
@@ -69,10 +64,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("database_url", redactDatabaseURL(c.DatabaseURL)),
 		slog.String("jwt_secret", "[REDACTED]"),
 		slog.Duration("access_token_ttl", c.AccessTokenTTL),
-		slog.Duration("refresh_token_ttl", c.RefreshTokenTTL),
 		slog.Any("allowed_origins", c.AllowedOrigins),
-		slog.Float64("rate_limit_rps", c.RateLimitRPS),
-		slog.Int("rate_limit_burst", c.RateLimitBurst),
 		slog.String("log_level", c.LogLevel.String()),
 		slog.Duration("shutdown_timeout", c.ShutdownTimeout),
 	)
@@ -98,18 +90,8 @@ func validate(cfg *Config, errs *[]error) {
 	if cfg.AccessTokenTTL <= 0 {
 		*errs = append(*errs, errors.New("TERMIX_ACCESS_TOKEN_TTL must be positive"))
 	}
-	if cfg.RefreshTokenTTL <= cfg.AccessTokenTTL {
-		*errs = append(*errs, errors.New("TERMIX_REFRESH_TOKEN_TTL must be greater than TERMIX_ACCESS_TOKEN_TTL"))
-	}
 	if cfg.ShutdownTimeout <= 0 {
 		*errs = append(*errs, errors.New("TERMIX_SHUTDOWN_TIMEOUT must be positive"))
-	}
-
-	if math.IsNaN(cfg.RateLimitRPS) || math.IsInf(cfg.RateLimitRPS, 0) || cfg.RateLimitRPS <= 0 {
-		*errs = append(*errs, errors.New("TERMIX_RATE_LIMIT_RPS must be a finite positive number"))
-	}
-	if cfg.RateLimitBurst <= 0 {
-		*errs = append(*errs, errors.New("TERMIX_RATE_LIMIT_BURST must be positive"))
 	}
 
 	for _, origin := range cfg.AllowedOrigins {
@@ -174,32 +156,6 @@ func envDuration(lookup LookupFunc, key string, fallback time.Duration, errs *[]
 		return 0
 	}
 	return d
-}
-
-func envFloat(lookup LookupFunc, key string, fallback float64, errs *[]error) float64 {
-	v, ok := lookup(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil {
-		*errs = append(*errs, fmt.Errorf("%s invalid float %q: %w", key, v, err))
-		return 0
-	}
-	return f
-}
-
-func envInt(lookup LookupFunc, key string, fallback int, errs *[]error) int {
-	v, ok := lookup(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		*errs = append(*errs, fmt.Errorf("%s invalid integer %q: %w", key, v, err))
-		return 0
-	}
-	return n
 }
 
 func envCSV(lookup LookupFunc, key string) []string {

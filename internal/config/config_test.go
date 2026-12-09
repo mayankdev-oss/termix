@@ -32,14 +32,8 @@ func TestLoadFromDefaults(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" {
 		t.Errorf("HTTPAddr = %q, want :8080", cfg.HTTPAddr)
 	}
-	if cfg.AccessTokenTTL != 15*time.Minute {
-		t.Errorf("AccessTokenTTL = %v, want 15m", cfg.AccessTokenTTL)
-	}
-	if cfg.RefreshTokenTTL != 7*24*time.Hour {
-		t.Errorf("RefreshTokenTTL = %v, want 168h", cfg.RefreshTokenTTL)
-	}
-	if cfg.RateLimitRPS != 10 || cfg.RateLimitBurst != 20 {
-		t.Errorf("rate limit = (%v, %d), want (10, 20)", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	if cfg.AccessTokenTTL != 7*24*time.Hour {
+		t.Errorf("AccessTokenTTL = %v, want 168h", cfg.AccessTokenTTL)
 	}
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("LogLevel = %v, want INFO", cfg.LogLevel)
@@ -55,11 +49,8 @@ func TestLoadFromDefaults(t *testing.T) {
 func TestLoadFromCustomValues(t *testing.T) {
 	env := validBaseEnv()
 	env["TERMIX_HTTP_ADDR"] = "127.0.0.1:9090"
-	env["TERMIX_ACCESS_TOKEN_TTL"] = "5m"
-	env["TERMIX_REFRESH_TOKEN_TTL"] = "24h"
+	env["TERMIX_ACCESS_TOKEN_TTL"] = "24h"
 	env["TERMIX_ALLOWED_ORIGINS"] = " https://app.example.com , , http://localhost:3000 "
-	env["TERMIX_RATE_LIMIT_RPS"] = "25.5"
-	env["TERMIX_RATE_LIMIT_BURST"] = "50"
 	env["TERMIX_LOG_LEVEL"] = "DEBUG"
 	env["TERMIX_SHUTDOWN_TIMEOUT"] = "3s"
 
@@ -71,12 +62,12 @@ func TestLoadFromCustomValues(t *testing.T) {
 	if cfg.HTTPAddr != "127.0.0.1:9090" {
 		t.Errorf("HTTPAddr = %q, want 127.0.0.1:9090", cfg.HTTPAddr)
 	}
+	if cfg.AccessTokenTTL != 24*time.Hour {
+		t.Errorf("AccessTokenTTL = %v, want 24h", cfg.AccessTokenTTL)
+	}
 	wantOrigins := []string{"https://app.example.com", "http://localhost:3000"}
 	if !slices.Equal(cfg.AllowedOrigins, wantOrigins) {
 		t.Errorf("AllowedOrigins = %v, want %v", cfg.AllowedOrigins, wantOrigins)
-	}
-	if cfg.RateLimitRPS != 25.5 || cfg.RateLimitBurst != 50 {
-		t.Errorf("rate limit = (%v, %d), want (25.5, 50)", cfg.RateLimitRPS, cfg.RateLimitBurst)
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want DEBUG", cfg.LogLevel)
@@ -118,26 +109,11 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			wantErr: "TERMIX_HTTP_ADDR",
 		},
 		{
-			name: "refresh ttl not greater than access ttl",
+			name: "non-positive access ttl",
 			mutate: func(m map[string]string) {
-				m["TERMIX_ACCESS_TOKEN_TTL"] = "1h"
-				m["TERMIX_REFRESH_TOKEN_TTL"] = "30m"
+				m["TERMIX_ACCESS_TOKEN_TTL"] = "0s"
 			},
-			wantErr: "TERMIX_REFRESH_TOKEN_TTL must be greater",
-		},
-		{
-			name: "invalid rate limit rps",
-			mutate: func(m map[string]string) {
-				m["TERMIX_RATE_LIMIT_RPS"] = "-5"
-			},
-			wantErr: "TERMIX_RATE_LIMIT_RPS",
-		},
-		{
-			name: "NaN rate limit rps",
-			mutate: func(m map[string]string) {
-				m["TERMIX_RATE_LIMIT_RPS"] = "NaN"
-			},
-			wantErr: "TERMIX_RATE_LIMIT_RPS",
+			wantErr: "TERMIX_ACCESS_TOKEN_TTL must be positive",
 		},
 		{
 			name: "invalid origin",
