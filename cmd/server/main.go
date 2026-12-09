@@ -74,6 +74,7 @@ func run() error {
 	})
 
 	srv := httpapi.NewHTTPServer(cfg.HTTPAddr, router)
+	srv.RegisterOnShutdown(hub.CloseAll)
 	logger.Info("termix_server_listening", slog.String("addr", cfg.HTTPAddr))
 	return httpapi.ServeWithGracefulShutdown(ctx, srv, cfg.ShutdownTimeout, logger)
 }

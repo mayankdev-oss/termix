@@ -209,6 +209,20 @@ func (h *Hub) evict(c *Client) {
 	c.closeSlowConn()
 }
 
+// CloseAll unregisters and disconnects every active client (e.g. during server shutdown).
+func (h *Hub) CloseAll() {
+	h.mu.Lock()
+	all := make([]*Client, 0, len(h.clients))
+	for c := range h.clients {
+		all = append(all, c)
+	}
+	h.mu.Unlock()
+
+	for _, c := range all {
+		h.evict(c)
+	}
+}
+
 // WritePump drains client.send on a single goroutine and emits periodic keepalive pings.
 func WritePump(ctx context.Context, conn FrameConn, client *Client, pingInterval, writeTimeout time.Duration) error {
 	if writeTimeout <= 0 {

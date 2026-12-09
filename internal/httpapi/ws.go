@@ -147,7 +147,7 @@ func (c *coderFrameConn) Ping(ctx context.Context) error {
 }
 
 func (c *coderFrameConn) CloseSlow() error {
-	return c.conn.Close(websocket.StatusPolicyViolation, "slow consumer")
+	return c.conn.CloseNow()
 }
 
 // ServeHTTP handles GET /v1/ws upgrades for authenticated principals.
@@ -180,9 +180,8 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pumpWG.Add(1)
 	go func() {
 		defer pumpWG.Done()
-		if err := realtime.WritePump(connCtx, &coderFrameConn{conn: conn}, client, h.pingInterval, h.writeTimeout); err != nil {
-			cancel()
-		}
+		defer cancel()
+		_ = realtime.WritePump(connCtx, &coderFrameConn{conn: conn}, client, h.pingInterval, h.writeTimeout)
 	}()
 
 	defer func() {
