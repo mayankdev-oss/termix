@@ -1,0 +1,7 @@
+.*
+*.md
+bin
+dist
+*.exe
+*.out
+*.test
