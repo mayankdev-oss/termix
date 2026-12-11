@@ -42,4 +42,14 @@ func TestEmbeddedMigrationsPresent(t *testing.T) {
 			t.Errorf("down migration missing %q", want)
 		}
 	}
+
+	dmUpBytes, err := fs.ReadFile(FS, "000002_add_dms.up.sql")
+	if err != nil {
+		t.Fatalf("read dm up migration: %v", err)
+	}
+	for _, want := range []string{"conversation_members", "dm_pairs", "'dm'"} {
+		if !strings.Contains(string(dmUpBytes), want) {
+			t.Errorf("dm up migration missing %q", want)
+		}
+	}
 }

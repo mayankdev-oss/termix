@@ -11,19 +11,25 @@ import (
 )
 
 type Querier interface {
+	AddConversationMember(ctx context.Context, arg AddConversationMemberParams) error
 	CreateSession(ctx context.Context, arg CreateSessionParams) (Session, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	EnsureConversation(ctx context.Context, arg EnsureConversationParams) (Conversation, error)
 	GetConversationByID(ctx context.Context, id uuid.UUID) (Conversation, error)
+	GetDMConversationByPair(ctx context.Context, arg GetDMConversationByPairParams) (Conversation, error)
 	GetGlobalConversation(ctx context.Context) (Conversation, error)
 	GetMessageByClientID(ctx context.Context, arg GetMessageByClientIDParams) (GetMessageByClientIDRow, error)
 	GetSessionByTokenHash(ctx context.Context, refreshTokenHash string) (Session, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
 	GetUserByUsername(ctx context.Context, username string) (User, error)
+	InsertDMPair(ctx context.Context, arg InsertDMPairParams) (int64, error)
 	InsertMessage(ctx context.Context, arg InsertMessageParams) (Message, error)
+	IsConversationMember(ctx context.Context, arg IsConversationMemberParams) (bool, error)
+	ListConversationMemberIDs(ctx context.Context, conversationID uuid.UUID) ([]uuid.UUID, error)
 	ListLatestMessages(ctx context.Context, arg ListLatestMessagesParams) ([]ListLatestMessagesRow, error)
 	ListMessagesAfter(ctx context.Context, arg ListMessagesAfterParams) ([]ListMessagesAfterRow, error)
 	ListMessagesBefore(ctx context.Context, arg ListMessagesBeforeParams) ([]ListMessagesBeforeRow, error)
+	ListUserDMConversations(ctx context.Context, userID uuid.UUID) ([]ListUserDMConversationsRow, error)
 	RevokeAllUserSessions(ctx context.Context, userID uuid.UUID) error
 	RevokeSessionByID(ctx context.Context, id uuid.UUID) (int64, error)
 	RevokeSessionByTokenHashForUser(ctx context.Context, arg RevokeSessionByTokenHashForUserParams) (int64, error)

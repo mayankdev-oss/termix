@@ -7,9 +7,26 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
+
+const addConversationMember = `-- name: AddConversationMember :exec
+INSERT INTO conversation_members (conversation_id, user_id)
+VALUES ($1, $2)
+ON CONFLICT (conversation_id, user_id) DO NOTHING
+`
+
+type AddConversationMemberParams struct {
+	ConversationID uuid.UUID
+	UserID         uuid.UUID
+}
+
+func (q *Queries) AddConversationMember(ctx context.Context, arg AddConversationMemberParams) error {
+	_, err := q.db.Exec(ctx, addConversationMember, arg.ConversationID, arg.UserID)
+	return err
+}
 
 const ensureConversation = `-- name: EnsureConversation :one
 INSERT INTO conversations (id, type, name)
@@ -55,6 +72,30 @@ func (q *Queries) GetConversationByID(ctx context.Context, id uuid.UUID) (Conver
 	return i, err
 }
 
+const getDMConversationByPair = `-- name: GetDMConversationByPair :one
+SELECT c.id, c.type, c.name, c.created_at
+FROM dm_pairs dp
+JOIN conversations c ON c.id = dp.conversation_id
+WHERE dp.user_low_id = $1 AND dp.user_high_id = $2
+`
+
+type GetDMConversationByPairParams struct {
+	UserLowID  uuid.UUID
+	UserHighID uuid.UUID
+}
+
+func (q *Queries) GetDMConversationByPair(ctx context.Context, arg GetDMConversationByPairParams) (Conversation, error) {
+	row := q.db.QueryRow(ctx, getDMConversationByPair, arg.UserLowID, arg.UserHighID)
+	var i Conversation
+	err := row.Scan(
+		&i.ID,
+		&i.Type,
+		&i.Name,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getGlobalConversation = `-- name: GetGlobalConversation :one
 SELECT id, type, name, created_at
 FROM conversations
@@ -72,4 +113,122 @@ func (q *Queries) GetGlobalConversation(ctx context.Context) (Conversation, erro
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const insertDMPair = `-- name: InsertDMPair :execrows
+INSERT INTO dm_pairs (user_low_id, user_high_id, conversation_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (user_low_id, user_high_id) DO NOTHING
+`
+
+type InsertDMPairParams struct {
+	UserLowID      uuid.UUID
+	UserHighID     uuid.UUID
+	ConversationID uuid.UUID
+}
+
+func (q *Queries) InsertDMPair(ctx context.Context, arg InsertDMPairParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertDMPair, arg.UserLowID, arg.UserHighID, arg.ConversationID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const isConversationMember = `-- name: IsConversationMember :one
+SELECT EXISTS (
+    SELECT 1
+    FROM conversation_members
+    WHERE conversation_id = $1 AND user_id = $2
+)
+`
+
+type IsConversationMemberParams struct {
+	ConversationID uuid.UUID
+	UserID         uuid.UUID
+}
+
+func (q *Queries) IsConversationMember(ctx context.Context, arg IsConversationMemberParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isConversationMember, arg.ConversationID, arg.UserID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const listConversationMemberIDs = `-- name: ListConversationMemberIDs :many
+SELECT user_id
+FROM conversation_members
+WHERE conversation_id = $1
+`
+
+func (q *Queries) ListConversationMemberIDs(ctx context.Context, conversationID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listConversationMemberIDs, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUserDMConversations = `-- name: ListUserDMConversations :many
+SELECT
+    c.id,
+    c.type,
+    c.name,
+    c.created_at,
+    u.id AS peer_user_id,
+    u.username AS peer_username
+FROM conversation_members self_m
+JOIN conversations c ON c.id = self_m.conversation_id
+JOIN conversation_members peer_m ON peer_m.conversation_id = c.id AND peer_m.user_id <> self_m.user_id
+JOIN users u ON u.id = peer_m.user_id
+WHERE self_m.user_id = $1 AND c.type = 'dm'
+ORDER BY c.created_at DESC
+`
+
+type ListUserDMConversationsRow struct {
+	ID           uuid.UUID
+	Type         string
+	Name         string
+	CreatedAt    time.Time
+	PeerUserID   uuid.UUID
+	PeerUsername string
+}
+
+func (q *Queries) ListUserDMConversations(ctx context.Context, userID uuid.UUID) ([]ListUserDMConversationsRow, error) {
+	rows, err := q.db.Query(ctx, listUserDMConversations, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListUserDMConversationsRow{}
+	for rows.Next() {
+		var i ListUserDMConversationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Type,
+			&i.Name,
+			&i.CreatedAt,
+			&i.PeerUserID,
+			&i.PeerUsername,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

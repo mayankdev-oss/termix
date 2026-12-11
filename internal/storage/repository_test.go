@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -109,5 +110,21 @@ func TestRepositoryInputValidation(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Errorf("expected ErrInvalidInput for mutually exclusive cursors, got %v", err)
+	}
+
+	if _, err := repo.GetOrCreateDM(ctx, uuid.Nil, "bob"); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("expected ErrInvalidInput for nil requester, got %v", err)
+	}
+	ok, err := repo.IsConversationMember(ctx, GlobalChatID, uuid.New())
+	if err != nil || !ok {
+		t.Errorf("GlobalChat membership = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	a := uuid.MustParse("00000000-0000-0000-0000-00000000000a")
+	b := uuid.MustParse("00000000-0000-0000-0000-00000000000b")
+	low1, high1 := orderUUIDPair(a, b)
+	low2, high2 := orderUUIDPair(b, a)
+	if low1 != a || high1 != b || low2 != a || high2 != b || bytes.Compare(low1[:], high1[:]) >= 0 {
+		t.Fatalf("orderUUIDPair failed symmetry: (%s,%s) (%s,%s)", low1, high1, low2, high2)
 	}
 }

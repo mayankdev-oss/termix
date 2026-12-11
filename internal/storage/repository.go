@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 const (
 	// GlobalChatType is the conversation type for v0.1.0 Global Chat.
 	GlobalChatType = "global"
+	// DMChatType is the conversation type for 1-to-1 direct messages.
+	DMChatType = "dm"
 	// GlobalChatName is the display name for the seeded Global Chat conversation.
 	GlobalChatName = "Global Chat"
 
@@ -47,12 +50,14 @@ type Session struct {
 	CreatedAt        time.Time
 }
 
-// Conversation represents a chat conversation (Global Chat in v0.1.0).
+// Conversation represents a chat conversation (Global Chat or 1-to-1 DM).
 type Conversation struct {
-	ID        uuid.UUID
-	Type      string
-	Name      string
-	CreatedAt time.Time
+	ID           uuid.UUID
+	Type         string
+	Name         string
+	PeerUserID   *uuid.UUID
+	PeerUsername string
+	CreatedAt    time.Time
 }
 
 // Message represents a persisted chat message enriched with sender username.
@@ -123,6 +128,165 @@ func (r *Repository) GetConversationByID(ctx context.Context, id uuid.UUID) (Con
 		return Conversation{}, mapPGError(err)
 	}
 	return conversationFromDB(row), nil
+}
+
+// GetOrCreateDM atomically resolves or creates the 1-to-1 DM conversation between requesterID and targetUsername.
+func (r *Repository) GetOrCreateDM(ctx context.Context, requesterID uuid.UUID, targetUsername string) (Conversation, error) {
+	if requesterID == uuid.Nil || targetUsername == "" {
+		return Conversation{}, fmt.Errorf("%w: requester_id and target username are required", ErrInvalidInput)
+	}
+
+	target, err := r.GetUserByUsername(ctx, targetUsername)
+	if err != nil {
+		return Conversation{}, err
+	}
+	if target.ID == requesterID {
+		return Conversation{}, fmt.Errorf("%w: cannot start a direct message with yourself", ErrInvalidInput)
+	}
+
+	lowID, highID := orderUUIDPair(requesterID, target.ID)
+	existing, err := r.queries.GetDMConversationByPair(ctx, db.GetDMConversationByPairParams{
+		UserLowID:  lowID,
+		UserHighID: highID,
+	})
+	if err == nil {
+		return dmConversationFromDB(existing, target.ID, target.Username), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Conversation{}, mapPGError(err)
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Conversation{}, fmt.Errorf("begin dm tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	qtx := r.queries.WithTx(tx)
+	convID := uuid.New()
+	conv, err := qtx.EnsureConversation(ctx, db.EnsureConversationParams{
+		ID:   convID,
+		Type: DMChatType,
+		Name: DMChatType,
+	})
+	if err != nil {
+		return Conversation{}, mapPGError(err)
+	}
+
+	inserted, err := qtx.InsertDMPair(ctx, db.InsertDMPairParams{
+		UserLowID:      lowID,
+		UserHighID:     highID,
+		ConversationID: conv.ID,
+	})
+	if err != nil {
+		return Conversation{}, mapPGError(err)
+	}
+	if inserted == 0 {
+		// Lost concurrent creation race; roll back orphan conversation and read committed pair.
+		_ = tx.Rollback(ctx)
+		winner, err := r.queries.GetDMConversationByPair(ctx, db.GetDMConversationByPairParams{
+			UserLowID:  lowID,
+			UserHighID: highID,
+		})
+		if err != nil {
+			return Conversation{}, mapPGError(err)
+		}
+		return dmConversationFromDB(winner, target.ID, target.Username), nil
+	}
+
+	for _, memberID := range []uuid.UUID{requesterID, target.ID} {
+		if err := qtx.AddConversationMember(ctx, db.AddConversationMemberParams{
+			ConversationID: conv.ID,
+			UserID:         memberID,
+		}); err != nil {
+			return Conversation{}, mapPGError(err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Conversation{}, fmt.Errorf("commit dm tx: %w", err)
+	}
+	return dmConversationFromDB(conv, target.ID, target.Username), nil
+}
+
+// IsConversationMember reports whether userID can read/write conversationID.
+func (r *Repository) IsConversationMember(ctx context.Context, conversationID, userID uuid.UUID) (bool, error) {
+	if conversationID == uuid.Nil || userID == uuid.Nil {
+		return false, nil
+	}
+	if conversationID == GlobalChatID {
+		return true, nil
+	}
+	ok, err := r.queries.IsConversationMember(ctx, db.IsConversationMemberParams{
+		ConversationID: conversationID,
+		UserID:         userID,
+	})
+	if err != nil {
+		return false, mapPGError(err)
+	}
+	return ok, nil
+}
+
+// ListConversationMemberIDs returns user IDs belonging to conversationID.
+func (r *Repository) ListConversationMemberIDs(ctx context.Context, conversationID uuid.UUID) ([]uuid.UUID, error) {
+	if conversationID == uuid.Nil {
+		return nil, fmt.Errorf("%w: conversation_id is required", ErrInvalidInput)
+	}
+	ids, err := r.queries.ListConversationMemberIDs(ctx, conversationID)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return ids, nil
+}
+
+// ListUserConversations returns Global Chat followed by all DM conversations userID belongs to.
+func (r *Repository) ListUserConversations(ctx context.Context, userID uuid.UUID) ([]Conversation, error) {
+	if userID == uuid.Nil {
+		return nil, fmt.Errorf("%w: user_id is required", ErrInvalidInput)
+	}
+	global, err := r.GetGlobalChat(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dms, err := r.queries.ListUserDMConversations(ctx, userID)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	out := make([]Conversation, 0, 1+len(dms))
+	out = append(out, global)
+	for _, dm := range dms {
+		peerID := dm.PeerUserID
+		out = append(out, Conversation{
+			ID:           dm.ID,
+			Type:         dm.Type,
+			Name:         "@" + dm.PeerUsername,
+			PeerUserID:   &peerID,
+			PeerUsername: dm.PeerUsername,
+			CreatedAt:    dm.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func orderUUIDPair(a, b uuid.UUID) (uuid.UUID, uuid.UUID) {
+	if bytes.Compare(a[:], b[:]) <= 0 {
+		return a, b
+	}
+	return b, a
+}
+
+func dmConversationFromDB(c db.Conversation, peerID uuid.UUID, peerUsername string) Conversation {
+	peer := peerID
+	return Conversation{
+		ID:           c.ID,
+		Type:         c.Type,
+		Name:         "@" + peerUsername,
+		PeerUserID:   &peer,
+		PeerUsername: peerUsername,
+		CreatedAt:    c.CreatedAt,
+	}
 }
 
 // CreateUser inserts a new user account with a pre-hashed password.

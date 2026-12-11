@@ -346,3 +346,93 @@ func TestIntegrationMessagesIdempotencyAndCursorPagination(t *testing.T) {
 		t.Fatalf("unexpected after2 page: %+v", after2)
 	}
 }
+
+func TestIntegrationDMsConcurrencyMembershipAndIsolation(t *testing.T) {
+	repo, _ := openIntegrationRepo(t)
+	ctx := context.Background()
+
+	alice, err := repo.CreateUser(ctx, "alice", "$argon2id$hash")
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	bob, err := repo.CreateUser(ctx, "bob", "$argon2id$hash")
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+	eve, err := repo.CreateUser(ctx, "eve", "$argon2id$hash")
+	if err != nil {
+		t.Fatalf("create eve: %v", err)
+	}
+
+	// Self-DM rejected, unknown user -> ErrNotFound.
+	if _, err := repo.GetOrCreateDM(ctx, alice.ID, "alice"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("self-DM err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := repo.GetOrCreateDM(ctx, alice.ID, "nobody"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown DM err = %v, want ErrNotFound", err)
+	}
+
+	// Concurrent creation between Alice->Bob and Bob->Alice yields one identical DM conversation.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	convs := make([]Conversation, 2)
+	errs := make([]error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		convs[0], errs[0] = repo.GetOrCreateDM(ctx, alice.ID, "bob")
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		convs[1], errs[1] = repo.GetOrCreateDM(ctx, bob.ID, "alice")
+	}()
+	close(start)
+	wg.Wait()
+
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("concurrent GetOrCreateDM errors: %v, %v", errs[0], errs[1])
+	}
+	if convs[0].ID == uuid.Nil || convs[0].ID != convs[1].ID {
+		t.Fatalf("expected identical DM conversation IDs, got %s and %s", convs[0].ID, convs[1].ID)
+	}
+	if convs[0].PeerUsername != "bob" || convs[1].PeerUsername != "alice" {
+		t.Fatalf("unexpected peer usernames: %+v / %+v", convs[0], convs[1])
+	}
+
+	dmID := convs[0].ID
+	if ok, err := repo.IsConversationMember(ctx, dmID, alice.ID); err != nil || !ok {
+		t.Fatalf("alice member = (%v, %v), want true", ok, err)
+	}
+	if ok, err := repo.IsConversationMember(ctx, dmID, bob.ID); err != nil || !ok {
+		t.Fatalf("bob member = (%v, %v), want true", ok, err)
+	}
+	if ok, err := repo.IsConversationMember(ctx, dmID, eve.ID); err != nil || ok {
+		t.Fatalf("eve member = (%v, %v), want false", ok, err)
+	}
+
+	memberIDs, err := repo.ListConversationMemberIDs(ctx, dmID)
+	if err != nil || len(memberIDs) != 2 {
+		t.Fatalf("ListConversationMemberIDs = (%v, %v), want 2 members", memberIDs, err)
+	}
+
+	listAlice, err := repo.ListUserConversations(ctx, alice.ID)
+	if err != nil || len(listAlice) != 2 || listAlice[0].ID != GlobalChatID || listAlice[1].ID != dmID {
+		t.Fatalf("ListUserConversations(alice) = (%+v, %v)", listAlice, err)
+	}
+
+	// DM messages stay isolated from Global Chat.
+	if _, created, err := repo.CreateMessageIdempotent(ctx, dmID, alice.ID, uuid.New(), "secret dm"); err != nil || !created {
+		t.Fatalf("dm send = (%v, %v)", created, err)
+	}
+	dmPage, err := repo.ListMessages(ctx, ListMessagesParams{ConversationID: dmID, Limit: 50})
+	if err != nil || len(dmPage.Messages) != 1 || dmPage.Messages[0].Content != "secret dm" {
+		t.Fatalf("unexpected dm messages: (%+v, %v)", dmPage, err)
+	}
+	globalPage, err := repo.ListMessages(ctx, ListMessagesParams{ConversationID: GlobalChatID, Limit: 50})
+	if err != nil || len(globalPage.Messages) != 0 {
+		t.Fatalf("dm message leaked into Global Chat: %+v", globalPage)
+	}
+}
