@@ -17,6 +17,18 @@ type Conversation struct {
 	CreatedAt time.Time
 }
 
+type ConversationMember struct {
+	ConversationID uuid.UUID
+	UserID         uuid.UUID
+	JoinedAt       time.Time
+}
+
+type DmPair struct {
+	UserLowID      uuid.UUID
+	UserHighID     uuid.UUID
+	ConversationID uuid.UUID
+}
+
 type Message struct {
 	ID             int64
 	ConversationID uuid.UUID
