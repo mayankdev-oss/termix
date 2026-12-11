@@ -14,7 +14,7 @@ import (
 	"github.com/mayankdev-oss/termix/client/tui"
 )
 
-const defaultServerURL = "http://localhost:8080"
+const defaultServerURL = "https://termix-chat.fly.dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

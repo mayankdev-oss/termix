@@ -235,7 +235,7 @@ func TestChatViewEventsSendAndLogout(t *testing.T) {
 	}
 
 	view := m.View()
-	for _, want := range []string{"TERMIX v0.1.0", "@alice", "online: 3", "earlier message", "hello chat"} {
+	for _, want := range []string{"TERMIX v0.1.1", "@alice", "online: 3", "earlier message", "hello chat"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("chat View() missing %q:\n%s", want, view)
 		}
