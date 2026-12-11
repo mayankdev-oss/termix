@@ -1,6 +1,6 @@
 # Termix
 
-Minimal, terminal-native real-time Global Chat built in Go with PostgreSQL, WebSockets, and Bubble Tea.
+Minimal, terminal-native real-time Global Chat & 1-to-1 DMs built in Go with PostgreSQL, WebSockets, and Bubble Tea.
 
 ## Install & Run (Zero Setup)
 
@@ -21,7 +21,7 @@ termix --server http://localhost:8080
 ## Controls & Commands
 
 - **Auth Screen (defaults to Create Account on first run):** `Tab` next field · `Enter` submit · `Ctrl+T` toggle Create Account / Sign In · `Esc` / `Ctrl+C` quit
-- **Chat Screen:** `Enter` send message · `PgUp` / `PgDn` (or `Ctrl+U` / `Ctrl+D`) scroll · `/logout` clear session & return to login · `/quit` / `Esc` / `Ctrl+C` exit
+- **Chat Screen:** `Enter` send message · `PgUp` / `PgDn` (or `Ctrl+U` / `Ctrl+D`) scroll · `/dm <username>` open 1-to-1 DM · `/global` return to Global Chat · `/dms` list active DMs · `/logout` clear session · `/quit` / `Esc` / `Ctrl+C` exit
 
 ## Features
 - **Single-node Go server (`cmd/server`):** Standard-library `net/http`, structured `log/slog` JSON logs with secret redaction, automatic embedded SQL migrations (`migrations/`), `pgx/v5` + `sqlc` persistence, and graceful shutdown.

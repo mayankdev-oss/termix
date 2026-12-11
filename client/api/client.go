@@ -48,12 +48,13 @@ type AuthResponse struct {
 	ExpiresIn   int64  `json:"expires_in"`
 }
 
-// Conversation represents Global Chat metadata.
+// Conversation represents Global Chat or a 1-to-1 DM conversation.
 type Conversation struct {
-	ID        uuid.UUID `json:"id"`
-	Type      string    `json:"type"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
+	ID           uuid.UUID `json:"id"`
+	Type         string    `json:"type"`
+	Name         string    `json:"name"`
+	PeerUsername string    `json:"peer_username,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // Message represents a persisted chat message returned by REST history endpoints.
@@ -146,7 +147,39 @@ func (c *Client) GetGlobalConversation(ctx context.Context, accessToken string) 
 
 // ListGlobalMessages fetches up to limit recent messages (ordered ascending by ID) using Bearer auth.
 func (c *Client) ListGlobalMessages(ctx context.Context, accessToken string, limit int) ([]Message, error) {
-	path := "/v1/conversations/global/messages"
+	return c.listMessagesAt(ctx, "/v1/conversations/global/messages", accessToken, limit)
+}
+
+// ListConversationMessages fetches up to limit recent messages for conversationID (Global or DM).
+func (c *Client) ListConversationMessages(ctx context.Context, accessToken string, conversationID uuid.UUID, limit int) ([]Message, error) {
+	return c.listMessagesAt(ctx, "/v1/conversations/"+conversationID.String()+"/messages", accessToken, limit)
+}
+
+// OpenDM resolves or creates a 1-to-1 DM conversation with targetUsername.
+func (c *Client) OpenDM(ctx context.Context, accessToken, targetUsername string) (Conversation, error) {
+	var res struct {
+		Conversation Conversation `json:"conversation"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/dms", accessToken, map[string]string{
+		"username": targetUsername,
+	}, &res); err != nil {
+		return Conversation{}, err
+	}
+	return res.Conversation, nil
+}
+
+// ListConversations returns Global Chat and all DM conversations the user belongs to.
+func (c *Client) ListConversations(ctx context.Context, accessToken string) ([]Conversation, error) {
+	var res struct {
+		Conversations []Conversation `json:"conversations"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/conversations", accessToken, nil, &res); err != nil {
+		return nil, err
+	}
+	return res.Conversations, nil
+}
+
+func (c *Client) listMessagesAt(ctx context.Context, path, accessToken string, limit int) ([]Message, error) {
 	if limit > 0 {
 		path += "?limit=" + strconv.Itoa(limit)
 	}

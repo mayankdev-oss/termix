@@ -16,11 +16,14 @@ import (
 )
 
 type fakeREST struct {
-	baseURL  string
-	loginFn  func(ctx context.Context, username, password string) (api.AuthResponse, error)
-	regFn    func(ctx context.Context, username, password string) (api.AuthResponse, error)
-	history  []api.Message
-	lastUser string
+	baseURL   string
+	loginFn   func(ctx context.Context, username, password string) (api.AuthResponse, error)
+	regFn     func(ctx context.Context, username, password string) (api.AuthResponse, error)
+	history   []api.Message
+	byConv    map[uuid.UUID][]api.Message
+	dmConvs   map[string]api.Conversation
+	lastUser  string
+	openDMErr error
 }
 
 func (f *fakeREST) BaseURL() string { return f.baseURL }
@@ -37,6 +40,31 @@ func (f *fakeREST) Login(ctx context.Context, username, password string) (api.Au
 
 func (f *fakeREST) ListGlobalMessages(_ context.Context, _ string, _ int) ([]api.Message, error) {
 	return f.history, nil
+}
+
+func (f *fakeREST) ListConversationMessages(_ context.Context, _ string, convID uuid.UUID, _ int) ([]api.Message, error) {
+	if f.byConv != nil {
+		return f.byConv[convID], nil
+	}
+	return nil, nil
+}
+
+func (f *fakeREST) OpenDM(_ context.Context, _ string, targetUsername string) (api.Conversation, error) {
+	if f.openDMErr != nil {
+		return api.Conversation{}, f.openDMErr
+	}
+	if c, ok := f.dmConvs[targetUsername]; ok {
+		return c, nil
+	}
+	return api.Conversation{}, errors.New("user not found")
+}
+
+func (f *fakeREST) ListConversations(_ context.Context, _ string) ([]api.Conversation, error) {
+	out := []api.Conversation{{ID: ws.GlobalChatID, Type: "global", Name: "Global Chat"}}
+	for _, c := range f.dmConvs {
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 type fakeStore struct {
@@ -63,11 +91,17 @@ func (f *fakeStore) Clear() error {
 	return nil
 }
 
+type fakeSentMsg struct {
+	convID  uuid.UUID
+	content string
+}
+
 type fakeWS struct {
-	events  chan ws.Event
-	sent    []string
-	closed  bool
-	started bool
+	events     chan ws.Event
+	sent       []fakeSentMsg
+	subscribed []uuid.UUID
+	closed     bool
+	started    bool
 }
 
 func newFakeWS() *fakeWS {
@@ -83,8 +117,12 @@ func (f *fakeWS) Close() error {
 	}
 	return nil
 }
-func (f *fakeWS) SendText(_ context.Context, content string) (uuid.UUID, error) {
-	f.sent = append(f.sent, content)
+func (f *fakeWS) Subscribe(_ context.Context, convID uuid.UUID) error {
+	f.subscribed = append(f.subscribed, convID)
+	return nil
+}
+func (f *fakeWS) SendTextTo(_ context.Context, convID uuid.UUID, content string) (uuid.UUID, error) {
+	f.sent = append(f.sent, fakeSentMsg{convID: convID, content: content})
 	return uuid.New(), nil
 }
 
@@ -167,9 +205,22 @@ func TestAuthModeToggleAndRegisterLoginTransition(t *testing.T) {
 	}
 }
 
-func TestChatViewEventsSendAndLogout(t *testing.T) {
+func TestChatViewEventsDMSwitchUnreadAndLogout(t *testing.T) {
 	fws := newFakeWS()
 	store := &fakeStore{}
+	dmID := uuid.New()
+	ts := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	rest := &fakeREST{
+		baseURL: "http://localhost:8080",
+		dmConvs: map[string]api.Conversation{
+			"bob": {ID: dmID, Type: "dm", Name: "@bob", PeerUsername: "bob"},
+		},
+		byConv: map[uuid.UUID][]api.Message{
+			dmID: {{ID: 10, ConversationID: dmID, SenderUsername: "bob", Content: "dm history", CreatedAt: ts}},
+		},
+	}
+
 	sess := clientauth.Session{
 		ServerURL:   "http://localhost:8080",
 		UserID:      uuid.New(),
@@ -179,7 +230,7 @@ func TestChatViewEventsSendAndLogout(t *testing.T) {
 	}
 
 	m := NewModel(Config{
-		REST:    &fakeREST{baseURL: "http://localhost:8080"},
+		REST:    rest,
 		Store:   store,
 		Session: &sess,
 		WSFactory: func(_, _ string, _ ws.HistoryFetcher) (WSClient, error) {
@@ -190,13 +241,11 @@ func TestChatViewEventsSendAndLogout(t *testing.T) {
 		t.Fatalf("expected auto-resume directly into screenChat")
 	}
 
-	// Simulate window resize + WS ready + connected history + live message.
-	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
 	m = updated.(Model)
 	updated, _ = m.Update(wsReadyMsg{gen: m.wsGen, client: fws})
 	m = updated.(Model)
 
-	ts := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	updated, _ = m.Update(wsEventMsg{
 		gen: m.wsGen,
 		ok:  true,
@@ -204,53 +253,87 @@ func TestChatViewEventsSendAndLogout(t *testing.T) {
 			Kind:        ws.EventConnected,
 			OnlineCount: 3,
 			History: []api.Message{
-				{ID: 1, SenderUsername: "bob", Content: "earlier message", CreatedAt: ts},
+				{ID: 1, ConversationID: ws.GlobalChatID, SenderUsername: "bob", Content: "earlier message", CreatedAt: ts},
 			},
 		},
 	})
 	m = updated.(Model)
 
-	updated, _ = m.Update(wsEventMsg{
-		gen: m.wsGen,
-		ok:  true,
-		ev: ws.Event{
-			Kind:    ws.EventMessageCreated,
-			Message: &api.Message{ID: 2, SenderUsername: "alice", Content: "hello chat", CreatedAt: ts},
-		},
-	})
-	m = updated.(Model)
-
-	// Duplicate ID should deduplicate cleanly.
-	updated, _ = m.Update(wsEventMsg{
-		gen: m.wsGen,
-		ok:  true,
-		ev: ws.Event{
-			Kind:    ws.EventMessageCreated,
-			Message: &api.Message{ID: 2, SenderUsername: "alice", Content: "hello chat", CreatedAt: ts},
-		},
-	})
-	m = updated.(Model)
-	if len(m.messages) != 2 {
-		t.Fatalf("expected 2 deduplicated messages, got %d", len(m.messages))
+	// Live Global message + duplicate check.
+	for range 2 {
+		updated, _ = m.Update(wsEventMsg{
+			gen: m.wsGen,
+			ok:  true,
+			ev: ws.Event{
+				Kind:    ws.EventMessageCreated,
+				Message: &api.Message{ID: 2, ConversationID: ws.GlobalChatID, SenderUsername: "alice", Content: "hello chat", CreatedAt: ts},
+			},
+		})
+		m = updated.(Model)
+	}
+	if len(m.messagesByConv[ws.GlobalChatID]) != 2 {
+		t.Fatalf("expected 2 deduplicated global messages, got %d", len(m.messagesByConv[ws.GlobalChatID]))
 	}
 
+	// Incoming DM while viewing Global Chat increments unread badge without polluting Global viewport.
+	updated, _ = m.Update(wsEventMsg{
+		gen: m.wsGen,
+		ok:  true,
+		ev: ws.Event{
+			Kind:    ws.EventMessageCreated,
+			Message: &api.Message{ID: 11, ConversationID: dmID, SenderUsername: "bob", Content: "psst", CreatedAt: ts},
+		},
+	})
+	m = updated.(Model)
 	view := m.View()
-	for _, want := range []string{"TERMIX v0.1.1", "@alice", "online: 3", "earlier message", "hello chat"} {
+	for _, want := range []string{"TERMIX v0.2.0", "Global Chat", "@alice", "online: 3", "unread: @bob(1)", "earlier message", "hello chat"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("chat View() missing %q:\n%s", want, view)
 		}
 	}
 
-	// Send chat message via composer.
-	m.composer.SetValue("ping everyone")
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	// Switch to DM via /dm @bob -> loads DM history, clears unread, subscribes on WS.
+	m.composer.SetValue("/dm @bob")
+	updated, dmCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(Model)
-	if cmd == nil {
-		t.Fatal("expected sendTextCmd")
+	if dmCmd == nil {
+		t.Fatal("expected openDMCmd")
 	}
-	_ = cmd()
-	if len(fws.sent) != 1 || fws.sent[0] != "ping everyone" {
-		t.Fatalf("expected WS SendText 'ping everyone', got %v", fws.sent)
+	updated, _ = m.Update(dmCmd())
+	m = updated.(Model)
+
+	if m.activeConvID != dmID || m.activeLabel != "DM @bob" || m.unreadCounts[dmID] != 0 {
+		t.Fatalf("expected active DM @bob, got id=%s label=%q unread=%d", m.activeConvID, m.activeLabel, m.unreadCounts[dmID])
+	}
+	if !strings.Contains(m.View(), "dm history") || !strings.Contains(m.View(), "psst") {
+		t.Fatalf("DM viewport missing history/live msg:\n%s", m.View())
+	}
+
+	// Send message inside DM targets dmID.
+	m.composer.SetValue("secret reply")
+	updated, sendCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	_ = sendCmd()
+	if len(fws.sent) != 1 || fws.sent[0].convID != dmID || fws.sent[0].content != "secret reply" {
+		t.Fatalf("unexpected DM SendTextTo: %+v", fws.sent)
+	}
+
+	// /dms prints active DM summary.
+	m.composer.SetValue("/dms")
+	updated, listCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	updated, _ = m.Update(listCmd())
+	m = updated.(Model)
+	if !strings.Contains(m.View(), "DMs: @bob") {
+		t.Fatalf("expected /dms summary in view:\n%s", m.View())
+	}
+
+	// /global switches back to Global Chat.
+	m.composer.SetValue("/global")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.activeConvID != ws.GlobalChatID || m.activeLabel != "Global Chat" {
+		t.Fatalf("expected Global Chat after /global, got %s %q", m.activeConvID, m.activeLabel)
 	}
 
 	// /logout clears session, closes WS, and returns to screenAuth.

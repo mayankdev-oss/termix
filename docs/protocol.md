@@ -20,8 +20,11 @@ CREATE TABLE users (
 ### 1.2 `sessions`
 Retained in schema (`migrations/000001_init_schema.up.sql`) and repository layer for future refresh-token support; unused by the minimal v0.1.0 7-day JWT auth flow.
 
-### 1.3 `conversations`
-Global Chat is seeded with UUID `00000000-0000-0000-0000-000000000001`, `type = 'global'`, and `name = 'Global Chat'`.
+### 1.3 `conversations`, `conversation_members`, and `dm_pairs`
+- Global Chat is seeded with UUID `00000000-0000-0000-0000-000000000001`, `type = 'global'`, and `name = 'Global Chat'`.
+- `conversations.type` supports `'global'` and `'dm'` (`migrations/000002_add_dms.up.sql`).
+- `conversation_members (conversation_id, user_id)` authorizes DM reads and writes.
+- `dm_pairs (user_low_id, user_high_id, conversation_id)` enforces `user_low_id < user_high_id` so two users always share one unique DM conversation.
 
 ### 1.4 `messages`
 ```sql
@@ -71,21 +74,12 @@ CREATE INDEX idx_messages_conv_id_desc ON messages (conversation_id, id DESC);
   - `200 OK`: Same payload as `/v1/auth/register`.
   - Errors: `401` (`invalid_credentials`).
 
-### 2.2 Global Chat Endpoints (Bearer Auth Required)
-- **`GET /v1/conversations/global`**
-  - `200 OK`:
-    ```json
-    {
-      "conversation": {
-        "id": "00000000-0000-0000-0000-000000000001",
-        "type": "global",
-        "name": "Global Chat",
-        "created_at": "2026-11-26T00:00:00Z"
-      }
-    }
-    ```
-- **`GET /v1/conversations/global/messages`**
-  - Optional query parameter `limit` (`1..100`, default `50`).
+### 2.2 Conversation & Message Endpoints (Bearer Auth Required)
+- **`GET /v1/conversations`** -> returns Global Chat and all DMs for the authenticated user (`{"conversations": [...]}`).
+- **`POST /v1/dms`** -> body `{"username": "bob"}` -> atomically resolves or creates the 1-to-1 DM (`200 OK`, `404 user_not_found`, `400 invalid_input`).
+- **`GET /v1/conversations/global`** -> returns Global Chat metadata.
+- **`GET /v1/conversations/global/messages`** & **`GET /v1/conversations/{id}/messages`**
+  - Optional query parameter `limit` (`1..100`, default `50`); DM endpoints enforce `conversation_members` membership (`403 forbidden`).
   - Returns the latest messages ordered ascending by `id`:
     ```json
     {

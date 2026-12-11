@@ -46,6 +46,19 @@ func (m *memChatStore) GetGlobalChat(_ context.Context) (storage.Conversation, e
 	}, nil
 }
 
+func (m *memChatStore) GetOrCreateDM(_ context.Context, _ uuid.UUID, _ string) (storage.Conversation, error) {
+	return storage.Conversation{}, storage.ErrNotFound
+}
+
+func (m *memChatStore) IsConversationMember(_ context.Context, convID, _ uuid.UUID) (bool, error) {
+	return convID == storage.GlobalChatID, nil
+}
+
+func (m *memChatStore) ListUserConversations(_ context.Context, _ uuid.UUID) ([]storage.Conversation, error) {
+	g, _ := m.GetGlobalChat(context.Background())
+	return []storage.Conversation{g}, nil
+}
+
 func (m *memChatStore) ListMessages(_ context.Context, params storage.ListMessagesParams) (storage.MessagePage, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -180,23 +180,19 @@ func (c *Client) Events() <-chan Event {
 	return c.events
 }
 
-// SendText sends a text message on the active WebSocket connection and returns its client_msg_id.
+// SendText sends a text message to the default configured conversation and returns its client_msg_id.
 func (c *Client) SendText(ctx context.Context, content string) (uuid.UUID, error) {
+	return c.SendTextTo(ctx, c.cfg.ConversationID, content)
+}
+
+// SendTextTo sends a text message to conversationID on the active WebSocket and returns its client_msg_id.
+func (c *Client) SendTextTo(ctx context.Context, conversationID uuid.UUID, content string) (uuid.UUID, error) {
+	if conversationID == uuid.Nil {
+		conversationID = c.cfg.ConversationID
+	}
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return uuid.Nil, ErrEmptyMessage
-	}
-
-	c.mu.RLock()
-	if c.closed {
-		c.mu.RUnlock()
-		return uuid.Nil, ErrClientClosed
-	}
-	sess := c.active
-	c.mu.RUnlock()
-
-	if sess == nil {
-		return uuid.Nil, ErrNotConnected
 	}
 
 	clientMsgID := uuid.New()
@@ -205,13 +201,51 @@ func (c *Client) SendText(ctx context.Context, content string) (uuid.UUID, error
 		Type:      "message.send",
 		RequestID: clientMsgID.String(),
 		Payload: map[string]any{
-			"conversation_id": c.cfg.ConversationID,
+			"conversation_id": conversationID,
 			"client_msg_id":   clientMsgID,
 			"content":         trimmed,
 		},
 	})
 	if err != nil {
 		return uuid.Nil, err
+	}
+
+	if err := c.sendFrame(ctx, raw); err != nil {
+		return uuid.Nil, err
+	}
+	return clientMsgID, nil
+}
+
+// Subscribe sends a subscribe frame for an additional conversation (such as a DM) on the active socket.
+func (c *Client) Subscribe(ctx context.Context, conversationID uuid.UUID) error {
+	if conversationID == uuid.Nil {
+		return errors.New("conversation_id is required")
+	}
+	raw, err := json.Marshal(outboundEnvelope{
+		V:         wsProtocolVersion,
+		Type:      "subscribe",
+		RequestID: uuid.NewString(),
+		Payload: map[string]any{
+			"conversation_id": conversationID,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return c.sendFrame(ctx, raw)
+}
+
+func (c *Client) sendFrame(ctx context.Context, raw []byte) error {
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return ErrClientClosed
+	}
+	sess := c.active
+	c.mu.RUnlock()
+
+	if sess == nil {
+		return ErrNotConnected
 	}
 
 	req := outboundReq{
@@ -222,25 +256,22 @@ func (c *Client) SendText(ctx context.Context, content string) (uuid.UUID, error
 	select {
 	case sess.sendCh <- req:
 	case <-sess.done:
-		return uuid.Nil, ErrNotConnected
+		return ErrNotConnected
 	case <-c.ctx.Done():
-		return uuid.Nil, ErrClientClosed
+		return ErrClientClosed
 	case <-ctx.Done():
-		return uuid.Nil, ctx.Err()
+		return ctx.Err()
 	}
 
 	select {
 	case writeErr := <-req.errCh:
-		if writeErr != nil {
-			return uuid.Nil, writeErr
-		}
-		return clientMsgID, nil
+		return writeErr
 	case <-sess.done:
-		return uuid.Nil, ErrNotConnected
+		return ErrNotConnected
 	case <-c.ctx.Done():
-		return uuid.Nil, ErrClientClosed
+		return ErrClientClosed
 	case <-ctx.Done():
-		return uuid.Nil, ctx.Err()
+		return ctx.Err()
 	}
 }
 

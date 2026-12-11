@@ -19,11 +19,17 @@ import (
 
 type memRepo struct {
 	users    map[string]storage.User
+	dms      map[string]storage.Conversation
+	members  map[string]bool
 	messages []storage.Message
 }
 
 func newMemRepo() *memRepo {
-	return &memRepo{users: make(map[string]storage.User)}
+	return &memRepo{
+		users:   make(map[string]storage.User),
+		dms:     make(map[string]storage.Conversation),
+		members: make(map[string]bool),
+	}
 }
 
 func (m *memRepo) CreateUser(_ context.Context, username, passwordHash string) (storage.User, error) {
@@ -58,12 +64,56 @@ func (m *memRepo) GetGlobalChat(_ context.Context) (storage.Conversation, error)
 }
 
 func (m *memRepo) ListMessages(_ context.Context, params storage.ListMessagesParams) (storage.MessagePage, error) {
-	limit := params.Limit
-	if limit <= 0 || limit > len(m.messages) {
-		limit = len(m.messages)
+	var filtered []storage.Message
+	for _, msg := range m.messages {
+		if msg.ConversationID == params.ConversationID {
+			filtered = append(filtered, msg)
+		}
 	}
-	start := len(m.messages) - limit
-	return storage.MessagePage{Messages: m.messages[start:]}, nil
+	limit := params.Limit
+	if limit <= 0 || limit > len(filtered) {
+		limit = len(filtered)
+	}
+	start := len(filtered) - limit
+	return storage.MessagePage{Messages: filtered[start:]}, nil
+}
+
+func (m *memRepo) GetOrCreateDM(_ context.Context, requesterID uuid.UUID, targetUsername string) (storage.Conversation, error) {
+	target, ok := m.users[targetUsername]
+	if !ok {
+		return storage.Conversation{}, storage.ErrNotFound
+	}
+	if conv, exists := m.dms[targetUsername]; exists {
+		return conv, nil
+	}
+	conv := storage.Conversation{
+		ID:           uuid.New(),
+		Type:         storage.DMChatType,
+		Name:         "@" + targetUsername,
+		PeerUserID:   &target.ID,
+		PeerUsername: targetUsername,
+		CreatedAt:    time.Now().UTC(),
+	}
+	m.dms[targetUsername] = conv
+	m.members[conv.ID.String()+":"+requesterID.String()] = true
+	m.members[conv.ID.String()+":"+target.ID.String()] = true
+	return conv, nil
+}
+
+func (m *memRepo) IsConversationMember(_ context.Context, convID, userID uuid.UUID) (bool, error) {
+	if convID == storage.GlobalChatID {
+		return true, nil
+	}
+	return m.members[convID.String()+":"+userID.String()], nil
+}
+
+func (m *memRepo) ListUserConversations(_ context.Context, _ uuid.UUID) ([]storage.Conversation, error) {
+	g, _ := m.GetGlobalChat(context.Background())
+	out := []storage.Conversation{g}
+	for _, dm := range m.dms {
+		out = append(out, dm)
+	}
+	return out, nil
 }
 
 func TestClientAgainstHTTPAPIRouter(t *testing.T) {
@@ -148,6 +198,33 @@ func TestClientAgainstHTTPAPIRouter(t *testing.T) {
 	}
 	if len(msgs) != 1 || msgs[0].Content != "first message" {
 		t.Fatalf("unexpected messages: %+v", msgs)
+	}
+
+	// Register bob and test DM REST calls.
+	bob, err := client.Register(ctx, "bob", "hunter2-secret")
+	if err != nil {
+		t.Fatalf("Register bob: %v", err)
+	}
+	dmConv, err := client.OpenDM(ctx, login.AccessToken, "bob")
+	if err != nil || dmConv.PeerUsername != "bob" {
+		t.Fatalf("OpenDM = (%+v, %v)", dmConv, err)
+	}
+	convs, err := client.ListConversations(ctx, login.AccessToken)
+	if err != nil || len(convs) != 2 {
+		t.Fatalf("ListConversations = (%+v, %v), want 2", convs, err)
+	}
+	repo.messages = append(repo.messages, storage.Message{
+		ID:             2,
+		ConversationID: dmConv.ID,
+		SenderID:       bob.User.ID,
+		SenderUsername: "bob",
+		ClientMsgID:    uuid.New(),
+		Content:        "dm note",
+		CreatedAt:      time.Now().UTC(),
+	})
+	dmMsgs, err := client.ListConversationMessages(ctx, login.AccessToken, dmConv.ID, 50)
+	if err != nil || len(dmMsgs) != 1 || dmMsgs[0].Content != "dm note" {
+		t.Fatalf("ListConversationMessages = (%+v, %v)", dmMsgs, err)
 	}
 
 	// Unauthorized call returns 401 APIError.

@@ -19,8 +19,8 @@ import (
 	"github.com/mayankdev-oss/termix/client/ws"
 )
 
-// Version is displayed in the minimal Termix TUI header.
-const Version = "v0.1.1"
+// Version is displayed in the Termix TUI header.
+const Version = "v0.2.0"
 
 const (
 	defaultHistoryLimit = 50
@@ -42,12 +42,15 @@ const (
 	modeRegister
 )
 
-// RESTClient abstracts REST authentication and Global Chat history requests.
+// RESTClient abstracts REST authentication, DM management, and message history requests.
 type RESTClient interface {
 	BaseURL() string
 	Register(ctx context.Context, username, password string) (api.AuthResponse, error)
 	Login(ctx context.Context, username, password string) (api.AuthResponse, error)
 	ListGlobalMessages(ctx context.Context, accessToken string, limit int) ([]api.Message, error)
+	ListConversationMessages(ctx context.Context, accessToken string, conversationID uuid.UUID, limit int) ([]api.Message, error)
+	OpenDM(ctx context.Context, accessToken, targetUsername string) (api.Conversation, error)
+	ListConversations(ctx context.Context, accessToken string) ([]api.Conversation, error)
 }
 
 // SessionStore abstracts 0600 local session storage.
@@ -61,7 +64,8 @@ type SessionStore interface {
 type WSClient interface {
 	Start()
 	Events() <-chan ws.Event
-	SendText(ctx context.Context, content string) (uuid.UUID, error)
+	SendTextTo(ctx context.Context, conversationID uuid.UUID, content string) (uuid.UUID, error)
+	Subscribe(ctx context.Context, conversationID uuid.UUID) error
 	Close() error
 }
 
@@ -100,11 +104,31 @@ type sendResultMsg struct {
 	err error
 }
 
+type convSwitchedMsg struct {
+	gen      int
+	conv     api.Conversation
+	messages []api.Message
+	err      error
+}
+
+type convListMsg struct {
+	gen   int
+	convs []api.Conversation
+	err   error
+}
+
+type dmHistoryRefreshMsg struct {
+	gen      int
+	convID   uuid.UUID
+	messages []api.Message
+	err      error
+}
+
 type logoutDoneMsg struct {
 	err error
 }
 
-// Model is the minimal single-screen Bubble Tea application for Termix v0.1.0.
+// Model is the minimal single-screen Bubble Tea application for Termix.
 type Model struct {
 	rest      RESTClient
 	store     SessionStore
@@ -125,14 +149,19 @@ type Model struct {
 	width  int
 	height int
 
-	session     *clientauth.Session
-	wsClient    WSClient
-	wsGen       int
-	connected   bool
-	onlineCount int
-	statusText  string
-	chatErr     string
-	messages    []api.Message
+	session        *clientauth.Session
+	wsClient       WSClient
+	wsGen          int
+	connected      bool
+	onlineCount    int
+	statusText     string
+	chatErr        string
+	infoText       string
+	activeConvID   uuid.UUID
+	activeLabel    string
+	messagesByConv map[uuid.UUID][]api.Message
+	dmPeers        map[uuid.UUID]string
+	unreadCounts   map[uuid.UUID]int
 }
 
 // NewModel constructs the Termix Bubble Tea Model, auto-resuming cfg.Session if valid.
@@ -155,26 +184,31 @@ func NewModel(cfg Config) Model {
 	passIn.Width = 34
 
 	comp := textinput.New()
-	comp.Placeholder = "Message Global Chat... (Enter send, /logout, Esc quit)"
+	comp.Placeholder = "Message Global Chat... (/dm <user>, /dms, /logout)"
 	comp.CharLimit = 2000
 	comp.Width = 60
 
 	vp := viewport.New(78, 16)
 
 	m := Model{
-		rest:       cfg.REST,
-		store:      cfg.Store,
-		wsFactory:  cfg.WSFactory,
-		theme:      defaultTheme(),
-		screen:     screenAuth,
-		authMode:   modeRegister,
-		userInput:  userIn,
-		passInput:  passIn,
-		composer:   comp,
-		viewport:   vp,
-		width:      80,
-		height:     24,
-		statusText: "connecting...",
+		rest:           cfg.REST,
+		store:          cfg.Store,
+		wsFactory:      cfg.WSFactory,
+		theme:          defaultTheme(),
+		screen:         screenAuth,
+		authMode:       modeRegister,
+		userInput:      userIn,
+		passInput:      passIn,
+		composer:       comp,
+		viewport:       vp,
+		width:          80,
+		height:         24,
+		statusText:     "connecting...",
+		activeConvID:   ws.GlobalChatID,
+		activeLabel:    "Global Chat",
+		messagesByConv: make(map[uuid.UUID][]api.Message),
+		dmPeers:        make(map[uuid.UUID]string),
+		unreadCounts:   make(map[uuid.UUID]int),
 	}
 
 	if cfg.Session != nil && cfg.Session.AccessToken != "" && !cfg.Session.IsExpired(time.Now().UTC()) {
@@ -236,11 +270,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		sess := msg.session
 		m.session = &sess
 		m.screen = screenChat
-		m.messages = nil
-		m.chatErr = ""
-		m.connected = false
-		m.onlineCount = 0
-		m.statusText = "connecting..."
+		m.resetChatState()
 		m.userInput.Blur()
 		m.passInput.Blur()
 		m.composer.Focus()
@@ -273,8 +303,44 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen != m.wsGen || !msg.ok || m.screen != screenChat {
 			return m, nil
 		}
-		m.handleWSEvent(msg.ev)
-		return m, waitWSEventCmd(msg.gen, m.wsClient)
+		extraCmd := m.handleWSEvent(msg.ev)
+		return m, tea.Batch(waitWSEventCmd(msg.gen, m.wsClient), extraCmd)
+
+	case convSwitchedMsg:
+		if msg.gen != m.wsGen || m.screen != screenChat {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.chatErr = friendlyErr(msg.err)
+			return m, nil
+		}
+		m.switchToConversation(msg.conv, msg.messages)
+		return m, nil
+
+	case convListMsg:
+		if msg.gen != m.wsGen || m.screen != screenChat {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.chatErr = friendlyErr(msg.err)
+			return m, nil
+		}
+		m.applyConversationList(msg.convs)
+		return m, nil
+
+	case dmHistoryRefreshMsg:
+		if msg.gen != m.wsGen || m.screen != screenChat {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.chatErr = friendlyErr(msg.err)
+			return m, nil
+		}
+		m.messagesByConv[msg.convID] = mergeMessages(m.messagesByConv[msg.convID], msg.messages)
+		if msg.convID == m.activeConvID {
+			m.refreshViewport(true)
+		}
+		return m, nil
 
 	case sendResultMsg:
 		if msg.err != nil {
@@ -303,6 +369,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.composer, compCmd = m.composer.Update(msg)
 	m.viewport, vpCmd = m.viewport.Update(msg)
 	return m, tea.Batch(compCmd, vpCmd)
+}
+
+func (m *Model) resetChatState() {
+	m.messagesByConv = make(map[uuid.UUID][]api.Message)
+	m.dmPeers = make(map[uuid.UUID]string)
+	m.unreadCounts = make(map[uuid.UUID]int)
+	m.activeConvID = ws.GlobalChatID
+	m.activeLabel = "Global Chat"
+	m.composer.Placeholder = "Message Global Chat... (/dm <user>, /dms, /logout)"
+	m.chatErr = ""
+	m.infoText = ""
+	m.connected = false
+	m.onlineCount = 0
+	m.statusText = "connecting..."
 }
 
 func (m Model) updateAuthKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -374,24 +454,70 @@ func (m Model) updateChatKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.composer.SetValue("")
 		m.chatErr = ""
+		m.infoText = ""
 
-		if text == "/quit" || text == "/exit" {
-			m.Close()
-			return m, tea.Quit
+		if cmdModel, cmd, handled := m.handleSlashCommand(text); handled {
+			return cmdModel, cmd
 		}
-		if text == "/logout" {
-			return m.triggerLogout()
-		}
+
 		if m.wsClient == nil {
 			m.chatErr = "not connected yet"
 			return m, nil
 		}
-		return m, sendTextCmd(m.wsClient, text)
+		return m, sendTextToCmd(m.wsClient, m.activeConvID, text)
 	}
 
 	var cmd tea.Cmd
 	m.composer, cmd = m.composer.Update(msg)
 	return m, cmd
+}
+
+func (m Model) handleSlashCommand(text string) (tea.Model, tea.Cmd, bool) {
+	if !strings.HasPrefix(text, "/") {
+		return m, nil, false
+	}
+
+	fields := strings.Fields(text)
+	switch fields[0] {
+	case "/quit", "/exit":
+		m.Close()
+		return m, tea.Quit, true
+	case "/logout":
+		next, cmd := m.triggerLogout()
+		return next, cmd, true
+	case "/global":
+		m.activeConvID = ws.GlobalChatID
+		m.activeLabel = "Global Chat"
+		m.composer.Placeholder = "Message Global Chat... (/dm <user>, /dms, /logout)"
+		delete(m.unreadCounts, ws.GlobalChatID)
+		m.refreshViewport(true)
+		return m, nil, true
+	case "/dms":
+		if m.rest == nil || m.session == nil {
+			m.chatErr = "not connected yet"
+			return m, nil, true
+		}
+		return m, listConversationsCmd(m.wsGen, m.rest, *m.session), true
+	case "/dm":
+		if len(fields) != 2 {
+			m.chatErr = "usage: /dm <username>"
+			return m, nil, true
+		}
+		target := strings.TrimPrefix(strings.TrimSpace(fields[1]), "@")
+		if len(target) < 3 {
+			m.chatErr = "usage: /dm <username>"
+			return m, nil, true
+		}
+		if m.rest == nil || m.session == nil {
+			m.chatErr = "not connected yet"
+			return m, nil, true
+		}
+		m.infoText = "opening DM @" + target + "..."
+		return m, openDMCmd(m.wsGen, m.rest, m.wsClient, *m.session, target), true
+	default:
+		m.chatErr = "unknown command (try /dm <user>, /global, /dms, /logout, /quit)"
+		return m, nil, true
+	}
 }
 
 func (m *Model) toggleAuthFocus() {
@@ -410,10 +536,7 @@ func (m Model) triggerLogout() (tea.Model, tea.Cmd) {
 	m.wsGen++
 	m.Close()
 	m.session = nil
-	m.messages = nil
-	m.connected = false
-	m.onlineCount = 0
-	m.chatErr = ""
+	m.resetChatState()
 	m.authErr = ""
 	m.authMode = modeLogin
 	m.authFocus = 0
@@ -431,7 +554,7 @@ func (m Model) triggerLogout() (tea.Model, tea.Cmd) {
 	}
 }
 
-func (m *Model) handleWSEvent(ev ws.Event) {
+func (m *Model) handleWSEvent(ev ws.Event) tea.Cmd {
 	switch ev.Kind {
 	case ws.EventConnected:
 		m.connected = true
@@ -439,9 +562,16 @@ func (m *Model) handleWSEvent(ev ws.Event) {
 		m.statusText = "connected"
 		m.chatErr = ""
 		if ev.History != nil {
-			m.messages = mergeMessages(m.messages, ev.History)
+			m.messagesByConv[ws.GlobalChatID] = mergeMessages(m.messagesByConv[ws.GlobalChatID], ev.History)
+		}
+		if m.activeConvID == ws.GlobalChatID {
+			m.refreshViewport(true)
+			return nil
 		}
 		m.refreshViewport(true)
+		if m.rest != nil && m.session != nil {
+			return refreshDMHistoryCmd(m.wsGen, m.rest, m.wsClient, *m.session, m.activeConvID)
+		}
 
 	case ws.EventDisconnected:
 		m.connected = false
@@ -452,9 +582,27 @@ func (m *Model) handleWSEvent(ev ws.Event) {
 
 	case ws.EventMessageCreated:
 		if ev.Message != nil {
+			convID := ev.Message.ConversationID
+			if convID == uuid.Nil {
+				convID = ws.GlobalChatID
+			}
+			selfName := ""
+			if m.session != nil {
+				selfName = m.session.Username
+			}
+			if convID != ws.GlobalChatID && ev.Message.SenderUsername != "" && ev.Message.SenderUsername != selfName {
+				if _, exists := m.dmPeers[convID]; !exists {
+					m.dmPeers[convID] = ev.Message.SenderUsername
+				}
+			}
+
 			atBottom := m.viewport.AtBottom()
-			m.messages = mergeMessages(m.messages, []api.Message{*ev.Message})
-			m.refreshViewport(atBottom)
+			m.messagesByConv[convID] = mergeMessages(m.messagesByConv[convID], []api.Message{*ev.Message})
+			if convID == m.activeConvID {
+				m.refreshViewport(atBottom)
+			} else {
+				m.unreadCounts[convID]++
+			}
 		}
 
 	case ws.EventError:
@@ -464,6 +612,53 @@ func (m *Model) handleWSEvent(ev ws.Event) {
 			m.chatErr = friendlyErr(ev.Err)
 		}
 	}
+	return nil
+}
+
+func (m *Model) switchToConversation(conv api.Conversation, messages []api.Message) {
+	m.activeConvID = conv.ID
+	if conv.ID == ws.GlobalChatID || conv.Type == "global" {
+		m.activeConvID = ws.GlobalChatID
+		m.activeLabel = "Global Chat"
+		m.composer.Placeholder = "Message Global Chat... (/dm <user>, /dms, /logout)"
+	} else {
+		peer := conv.PeerUsername
+		if peer == "" {
+			peer = strings.TrimPrefix(conv.Name, "@")
+		}
+		m.dmPeers[conv.ID] = peer
+		m.activeLabel = "DM @" + peer
+		m.composer.Placeholder = fmt.Sprintf("Message @%s... (/global, /dm <user>, /dms)", peer)
+	}
+	delete(m.unreadCounts, m.activeConvID)
+	m.messagesByConv[m.activeConvID] = mergeMessages(m.messagesByConv[m.activeConvID], messages)
+	m.infoText = ""
+	m.chatErr = ""
+	m.refreshViewport(true)
+}
+
+func (m *Model) applyConversationList(convs []api.Conversation) {
+	var parts []string
+	for _, c := range convs {
+		if c.ID == ws.GlobalChatID || c.Type == "global" {
+			continue
+		}
+		peer := c.PeerUsername
+		if peer == "" {
+			peer = strings.TrimPrefix(c.Name, "@")
+		}
+		m.dmPeers[c.ID] = peer
+		if n := m.unreadCounts[c.ID]; n > 0 {
+			parts = append(parts, fmt.Sprintf("@%s (%d new)", peer, n))
+		} else {
+			parts = append(parts, "@"+peer)
+		}
+	}
+	if len(parts) == 0 {
+		m.infoText = "No DMs yet — type /dm <username> to start one"
+		return
+	}
+	m.infoText = "DMs: " + strings.Join(parts, ", ") + " (use /dm <user> or /global)"
 }
 
 func mergeMessages(existing, incoming []api.Message) []api.Message {
@@ -514,8 +709,9 @@ func (m *Model) resize(width, height int) {
 }
 
 func (m *Model) refreshViewport(scrollBottom bool) {
-	if len(m.messages) == 0 {
-		m.viewport.SetContent(m.theme.hint.Render("  No messages yet. Say hello to Global Chat!"))
+	msgs := m.messagesByConv[m.activeConvID]
+	if len(msgs) == 0 {
+		m.viewport.SetContent(m.theme.hint.Render("  No messages yet in " + m.activeLabel + ". Say hello!"))
 		return
 	}
 
@@ -526,7 +722,7 @@ func (m *Model) refreshViewport(scrollBottom bool) {
 		selfName = m.session.Username
 	}
 
-	for i, msg := range m.messages {
+	for i, msg := range msgs {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
@@ -561,7 +757,7 @@ func sanitizeTerminalText(s string) string {
 	return b.String()
 }
 
-// View renders the active Login/Register or Global Chat screen.
+// View renders the active Login/Register or Chat screen.
 func (m Model) View() string {
 	if m.screen == screenAuth {
 		return m.viewAuth()
@@ -583,7 +779,7 @@ func (m Model) viewAuth() string {
 	}
 
 	var b strings.Builder
-	b.WriteString(m.theme.title.Render("TERMIX " + Version + " — Global Chat"))
+	b.WriteString(m.theme.title.Render("TERMIX " + Version + " — Global Chat & DMs"))
 	b.WriteString("\n")
 	if serverLine != "" {
 		b.WriteString(serverLine + "\n")
@@ -613,7 +809,8 @@ func (m Model) viewChat() string {
 		statusBadge = m.theme.badgeOnline.Render("● " + m.statusText)
 	}
 
-	headerText := fmt.Sprintf(" TERMIX %s  |  Global Chat  |  @%s  |  online: %d ", Version, username, m.onlineCount)
+	unreadSuffix := m.formatUnreadSummary()
+	headerText := fmt.Sprintf(" TERMIX %s  |  %s  |  @%s  |  online: %d%s ", Version, m.activeLabel, username, m.onlineCount, unreadSuffix)
 	headerBar := m.theme.header.Width(m.width).Render(headerText)
 
 	divider := m.theme.divider.Render(strings.Repeat("─", max(10, m.width)))
@@ -621,10 +818,12 @@ func (m Model) viewChat() string {
 	statusRow := " " + statusBadge
 	if m.chatErr != "" {
 		statusRow += "   " + m.theme.errorText.Render(m.chatErr)
+	} else if m.infoText != "" {
+		statusRow += "   " + m.theme.subtitle.Render(m.infoText)
 	}
 
 	composerRow := " > " + m.composer.View()
-	helpRow := m.theme.hint.Render(" Enter: send  |  PgUp/PgDn: scroll  |  /logout  |  Esc/Ctrl+C: quit")
+	helpRow := m.theme.hint.Render(" Enter: send  |  /dm <user>  |  /global  |  /dms  |  /logout  |  Esc: quit")
 
 	return strings.Join([]string{
 		headerBar,
@@ -634,6 +833,32 @@ func (m Model) viewChat() string {
 		composerRow,
 		helpRow,
 	}, "\n")
+}
+
+func (m Model) formatUnreadSummary() string {
+	if len(m.unreadCounts) == 0 {
+		return ""
+	}
+	var badges []string
+	for convID, count := range m.unreadCounts {
+		if count <= 0 || convID == m.activeConvID {
+			continue
+		}
+		if convID == ws.GlobalChatID {
+			badges = append(badges, fmt.Sprintf("Global(%d)", count))
+			continue
+		}
+		if peer := m.dmPeers[convID]; peer != "" {
+			badges = append(badges, fmt.Sprintf("@%s(%d)", peer, count))
+		} else {
+			badges = append(badges, fmt.Sprintf("DM(%d)", count))
+		}
+	}
+	if len(badges) == 0 {
+		return ""
+	}
+	slices.Sort(badges)
+	return "  |  unread: " + strings.Join(badges, " ")
 }
 
 func (m Model) submitAuthCmd(username, password string) tea.Cmd {
@@ -701,6 +926,49 @@ func (m Model) startWSCmd(gen int, sess clientauth.Session) tea.Cmd {
 	}
 }
 
+func openDMCmd(gen int, rest RESTClient, wsClient WSClient, sess clientauth.Session, target string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		conv, err := rest.OpenDM(ctx, sess.AccessToken, target)
+		if err != nil {
+			return convSwitchedMsg{gen: gen, err: err}
+		}
+		msgs, err := rest.ListConversationMessages(ctx, sess.AccessToken, conv.ID, defaultHistoryLimit)
+		if err != nil {
+			return convSwitchedMsg{gen: gen, err: err}
+		}
+		if wsClient != nil {
+			_ = wsClient.Subscribe(ctx, conv.ID)
+		}
+		return convSwitchedMsg{gen: gen, conv: conv, messages: msgs}
+	}
+}
+
+func refreshDMHistoryCmd(gen int, rest RESTClient, wsClient WSClient, sess clientauth.Session, convID uuid.UUID) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if wsClient != nil {
+			_ = wsClient.Subscribe(ctx, convID)
+		}
+		msgs, err := rest.ListConversationMessages(ctx, sess.AccessToken, convID, defaultHistoryLimit)
+		return dmHistoryRefreshMsg{gen: gen, convID: convID, messages: msgs, err: err}
+	}
+}
+
+func listConversationsCmd(gen int, rest RESTClient, sess clientauth.Session) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		convs, err := rest.ListConversations(ctx, sess.AccessToken)
+		return convListMsg{gen: gen, convs: convs, err: err}
+	}
+}
+
 func waitWSEventCmd(gen int, client WSClient) tea.Cmd {
 	return func() tea.Msg {
 		if client == nil {
@@ -711,11 +979,11 @@ func waitWSEventCmd(gen int, client WSClient) tea.Cmd {
 	}
 }
 
-func sendTextCmd(client WSClient, text string) tea.Cmd {
+func sendTextToCmd(client WSClient, convID uuid.UUID, text string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := client.SendText(ctx, text)
+		_, err := client.SendTextTo(ctx, convID, text)
 		return sendResultMsg{err: err}
 	}
 }
