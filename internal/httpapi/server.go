@@ -34,8 +34,11 @@ func NewRouter(deps Dependencies) http.Handler {
 	mux.HandleFunc("POST /v1/auth/register", h.Register)
 	mux.HandleFunc("POST /v1/auth/login", h.Login)
 
+	mux.Handle("GET /v1/conversations", requireAuth(http.HandlerFunc(h.ListConversations)))
 	mux.Handle("GET /v1/conversations/global", requireAuth(http.HandlerFunc(h.GetGlobalConversation)))
 	mux.Handle("GET /v1/conversations/global/messages", requireAuth(http.HandlerFunc(h.ListGlobalMessages)))
+	mux.Handle("GET /v1/conversations/{id}/messages", requireAuth(http.HandlerFunc(h.ListConversationMessages)))
+	mux.Handle("POST /v1/dms", requireAuth(http.HandlerFunc(h.OpenDM)))
 
 	if deps.WSHandler != nil {
 		mux.Handle("GET /v1/ws", requireAuth(deps.WSHandler))

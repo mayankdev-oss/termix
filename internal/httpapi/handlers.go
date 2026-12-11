@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,10 +25,13 @@ type AuthService interface {
 	Login(ctx context.Context, username, password string) (auth.Result, error)
 }
 
-// HistoryStore defines Global Chat metadata and message history queries.
+// HistoryStore defines conversation management and message history queries.
 type HistoryStore interface {
 	GetGlobalChat(ctx context.Context) (storage.Conversation, error)
 	ListMessages(ctx context.Context, params storage.ListMessagesParams) (storage.MessagePage, error)
+	GetOrCreateDM(ctx context.Context, requesterID uuid.UUID, targetUsername string) (storage.Conversation, error)
+	IsConversationMember(ctx context.Context, conversationID, userID uuid.UUID) (bool, error)
+	ListUserConversations(ctx context.Context, userID uuid.UUID) ([]storage.Conversation, error)
 }
 
 // Handler implements Termix REST v1 endpoints.
@@ -54,11 +58,16 @@ type credentialsRequest struct {
 	Password string `json:"password"`
 }
 
+type openDMRequest struct {
+	Username string `json:"username"`
+}
+
 type conversationDTO struct {
-	ID        uuid.UUID `json:"id"`
-	Type      string    `json:"type"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
+	ID           uuid.UUID `json:"id"`
+	Type         string    `json:"type"`
+	Name         string    `json:"name"`
+	PeerUsername string    `json:"peer_username,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 type messageDTO struct {
@@ -146,17 +155,107 @@ func (h *Handler) GetGlobalConversation(w http.ResponseWriter, r *http.Request) 
 	}
 
 	writeJSON(w, http.StatusOK, map[string]conversationDTO{
-		"conversation": {
-			ID:        conv.ID,
-			Type:      conv.Type,
-			Name:      conv.Name,
-			CreatedAt: conv.CreatedAt,
-		},
+		"conversation": toConversationDTO(conv),
+	})
+}
+
+// OpenDM resolves or creates a 1-to-1 direct message conversation with a target username.
+func (h *Handler) OpenDM(w http.ResponseWriter, r *http.Request) {
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	var req openDMRequest
+	if err := decodeJSON(w, r, &req, maxAuthBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return
+	}
+
+	target := strings.TrimSpace(req.Username)
+	if err := auth.ValidateUsername(target); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return
+	}
+
+	conv, err := h.history.GetOrCreateDM(r.Context(), principal.UserID, target)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrNotFound):
+			writeError(w, http.StatusNotFound, "user_not_found", "target user not found")
+		case errors.Is(err, storage.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
+		default:
+			h.logger.Error("open_dm_failed", slog.String("error", err.Error()))
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to open direct message")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]conversationDTO{
+		"conversation": toConversationDTO(conv),
+	})
+}
+
+// ListConversations returns Global Chat and all DM conversations the authenticated user belongs to.
+func (h *Handler) ListConversations(w http.ResponseWriter, r *http.Request) {
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	convs, err := h.history.ListUserConversations(r.Context(), principal.UserID)
+	if err != nil {
+		h.logger.Error("list_conversations_failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list conversations")
+		return
+	}
+
+	dtos := make([]conversationDTO, 0, len(convs))
+	for _, c := range convs {
+		dtos = append(dtos, toConversationDTO(c))
+	}
+	writeJSON(w, http.StatusOK, map[string][]conversationDTO{
+		"conversations": dtos,
 	})
 }
 
 // ListGlobalMessages returns the latest messages (default 50, max 100) in Global Chat ordered ascending by ID.
 func (h *Handler) ListGlobalMessages(w http.ResponseWriter, r *http.Request) {
+	h.listMessagesForConversation(w, r, storage.GlobalChatID)
+}
+
+// ListConversationMessages returns the latest messages for an authorized conversation (Global Chat or DM).
+func (h *Handler) ListConversationMessages(w http.ResponseWriter, r *http.Request) {
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	convID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil || convID == uuid.Nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", "invalid conversation id")
+		return
+	}
+
+	allowed, err := h.history.IsConversationMember(r.Context(), convID, principal.UserID)
+	if err != nil {
+		h.logger.Error("check_membership_failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to authorize conversation")
+		return
+	}
+	if !allowed {
+		writeError(w, http.StatusForbidden, "forbidden", "not a member of conversation")
+		return
+	}
+
+	h.listMessagesForConversation(w, r, convID)
+}
+
+func (h *Handler) listMessagesForConversation(w http.ResponseWriter, r *http.Request, conversationID uuid.UUID) {
 	limit := storage.DefaultMessageLimit
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
@@ -168,7 +267,7 @@ func (h *Handler) ListGlobalMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	page, err := h.history.ListMessages(r.Context(), storage.ListMessagesParams{
-		ConversationID: storage.GlobalChatID,
+		ConversationID: conversationID,
 		Limit:          limit,
 	})
 	if err != nil {
@@ -193,6 +292,16 @@ func (h *Handler) ListGlobalMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]messageDTO{
 		"messages": dtos,
 	})
+}
+
+func toConversationDTO(c storage.Conversation) conversationDTO {
+	return conversationDTO{
+		ID:           c.ID,
+		Type:         c.Type,
+		Name:         c.Name,
+		PeerUsername: c.PeerUsername,
+		CreatedAt:    c.CreatedAt,
+	}
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {

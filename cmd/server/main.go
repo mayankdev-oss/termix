@@ -61,6 +61,7 @@ func run() error {
 	hub := realtime.NewHub()
 
 	wsHandler := httpapi.NewWSHandler(hub, chatSvc, httpapi.WSConfig{
+		Members:        repo,
 		AllowedOrigins: cfg.AllowedOrigins,
 		Logger:         logger,
 	})

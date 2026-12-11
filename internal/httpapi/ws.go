@@ -23,13 +23,20 @@ const (
 	wsMaxReadBytes    = 4096
 )
 
-// ChatSender defines Global Chat send operations needed by WSHandler.
+// ChatSender defines chat send operations needed by WSHandler.
 type ChatSender interface {
 	SendMessage(ctx context.Context, senderID, conversationID, clientMsgID uuid.UUID, rawContent string) (chat.SendResult, error)
 }
 
-// WSConfig tunes WebSocket upgrade, keepalive, and buffering behavior.
+// MembershipStore checks conversation membership and resolves DM recipients for live delivery.
+type MembershipStore interface {
+	IsConversationMember(ctx context.Context, conversationID, userID uuid.UUID) (bool, error)
+	ListConversationMemberIDs(ctx context.Context, conversationID uuid.UUID) ([]uuid.UUID, error)
+}
+
+// WSConfig tunes WebSocket upgrade, keepalive, membership checks, and buffering behavior.
 type WSConfig struct {
+	Members        MembershipStore
 	AllowedOrigins []string
 	SendBuffer     int
 	PingInterval   time.Duration
@@ -41,6 +48,7 @@ type WSConfig struct {
 type WSHandler struct {
 	hub            *realtime.Hub
 	chat           ChatSender
+	members        MembershipStore
 	originPatterns []string
 	sendBuffer     int
 	pingInterval   time.Duration
@@ -48,7 +56,7 @@ type WSHandler struct {
 	logger         *slog.Logger
 }
 
-// NewWSHandler constructs a WSHandler configured for Global Chat WS v1.
+// NewWSHandler constructs a WSHandler configured for Global Chat and DM WS v1.
 func NewWSHandler(hub *realtime.Hub, chatSvc ChatSender, cfg WSConfig) *WSHandler {
 	logger := cfg.Logger
 	if logger == nil {
@@ -70,6 +78,7 @@ func NewWSHandler(hub *realtime.Hub, chatSvc ChatSender, cfg WSConfig) *WSHandle
 	return &WSHandler{
 		hub:            hub,
 		chat:           chatSvc,
+		members:        cfg.Members,
 		originPatterns: originPatternsFromURLs(cfg.AllowedOrigins),
 		sendBuffer:     sendBuffer,
 		pingInterval:   pingInterval,
@@ -186,11 +195,13 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	defer func() {
 		cancel()
-		convID, remaining, wasSub := h.hub.Unregister(client)
+		drops := h.hub.Unregister(client)
 		pumpWG.Wait()
 		_ = conn.CloseNow()
-		if wasSub {
-			h.broadcastPresence(convID, remaining)
+		for _, drop := range drops {
+			if drop.ConversationID == storage.GlobalChatID {
+				h.broadcastPresence(drop.ConversationID, drop.OnlineCount)
+			}
 		}
 	}()
 
@@ -224,7 +235,7 @@ func (h *WSHandler) handleFrame(ctx context.Context, client *realtime.Client, da
 
 	switch env.Type {
 	case "subscribe":
-		h.handleSubscribe(client, env, subscribed)
+		h.handleSubscribe(ctx, client, env, subscribed)
 	case "message.send":
 		h.handleMessageSend(ctx, client, env, *subscribed)
 	default:
@@ -233,14 +244,21 @@ func (h *WSHandler) handleFrame(ctx context.Context, client *realtime.Client, da
 	return true
 }
 
-func (h *WSHandler) handleSubscribe(client *realtime.Client, env wsEnvelope, subscribed *bool) {
+func (h *WSHandler) handleSubscribe(ctx context.Context, client *realtime.Client, env wsEnvelope, subscribed *bool) {
 	var p wsSubscribePayload
-	if err := json.Unmarshal(env.Payload, &p); err != nil {
+	if err := json.Unmarshal(env.Payload, &p); err != nil || p.ConversationID == uuid.Nil {
 		h.sendError(client, env.RequestID, "invalid_payload", "invalid subscribe payload")
 		return
 	}
-	if p.ConversationID != storage.GlobalChatID {
-		h.sendError(client, env.RequestID, "forbidden", "only Global Chat is supported")
+
+	allowed, err := h.isMember(ctx, p.ConversationID, client.UserID)
+	if err != nil {
+		h.logger.Error("ws_subscribe_auth_failed", slog.String("error", err.Error()))
+		h.sendError(client, env.RequestID, "internal_error", "failed to authorize subscription")
+		return
+	}
+	if !allowed {
+		h.sendError(client, env.RequestID, "forbidden", "not a member of conversation")
 		return
 	}
 
@@ -254,7 +272,9 @@ func (h *WSHandler) handleSubscribe(client *realtime.Client, env wsEnvelope, sub
 		ConversationID: p.ConversationID,
 		OnlineCount:    count,
 	})
-	h.broadcastPresence(p.ConversationID, count)
+	if p.ConversationID == storage.GlobalChatID {
+		h.broadcastPresence(p.ConversationID, count)
+	}
 }
 
 func (h *WSHandler) handleMessageSend(ctx context.Context, client *realtime.Client, env wsEnvelope, subscribed bool) {
@@ -291,16 +311,47 @@ func (h *WSHandler) handleMessageSend(ctx context.Context, client *realtime.Clie
 	})
 
 	if res.Created {
-		h.broadcastEvent(res.Message.ConversationID, "message.created", wsMessageCreatedPayload{
-			ID:             res.Message.ID,
-			ConversationID: res.Message.ConversationID,
-			SenderID:       res.Message.SenderID,
-			SenderUsername: res.Message.SenderUsername,
-			ClientMsgID:    res.Message.ClientMsgID,
-			Content:        res.Message.Content,
-			CreatedAt:      res.Message.CreatedAt,
-		})
+		h.deliverCreatedMessage(ctx, res.Message)
 	}
+}
+
+func (h *WSHandler) deliverCreatedMessage(ctx context.Context, msg storage.Message) {
+	payload := wsMessageCreatedPayload{
+		ID:             msg.ID,
+		ConversationID: msg.ConversationID,
+		SenderID:       msg.SenderID,
+		SenderUsername: msg.SenderUsername,
+		ClientMsgID:    msg.ClientMsgID,
+		Content:        msg.Content,
+		CreatedAt:      msg.CreatedAt,
+	}
+
+	if msg.ConversationID == storage.GlobalChatID || h.members == nil {
+		h.broadcastEvent(msg.ConversationID, "message.created", payload)
+		return
+	}
+
+	frame, err := marshalEvent("message.created", "", payload)
+	if err != nil {
+		return
+	}
+	memberIDs, err := h.members.ListConversationMemberIDs(ctx, msg.ConversationID)
+	if err != nil {
+		h.logger.Warn("list_dm_members_failed", slog.String("error", err.Error()))
+		h.hub.Broadcast(msg.ConversationID, frame)
+		return
+	}
+	h.hub.BroadcastToRoomAndUsers(msg.ConversationID, memberIDs, frame)
+}
+
+func (h *WSHandler) isMember(ctx context.Context, conversationID, userID uuid.UUID) (bool, error) {
+	if conversationID == storage.GlobalChatID {
+		return true, nil
+	}
+	if h.members == nil {
+		return false, nil
+	}
+	return h.members.IsConversationMember(ctx, conversationID, userID)
 }
 
 func isChatValidationError(err error) bool {

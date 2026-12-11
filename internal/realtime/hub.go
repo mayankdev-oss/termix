@@ -24,6 +24,12 @@ type FrameConn interface {
 	CloseSlow() error
 }
 
+// RoomDrop describes a room subscription removed when a client disconnects.
+type RoomDrop struct {
+	ConversationID uuid.UUID
+	OnlineCount    int
+}
+
 // Client represents a connected WebSocket subscriber in the Hub.
 type Client struct {
 	ID       uuid.UUID
@@ -32,7 +38,7 @@ type Client struct {
 
 	conn      FrameConn
 	send      chan []byte
-	convID    uuid.UUID
+	rooms     map[uuid.UUID]struct{}
 	closeOnce sync.Once
 	evictOnce sync.Once
 }
@@ -48,6 +54,7 @@ func NewClient(userID uuid.UUID, username string, conn FrameConn, bufferSize int
 		Username: username,
 		conn:     conn,
 		send:     make(chan []byte, bufferSize),
+		rooms:    make(map[uuid.UUID]struct{}),
 	}
 }
 
@@ -66,18 +73,20 @@ func (c *Client) closeSlowConn() {
 	})
 }
 
-// Hub tracks active WebSocket clients and conversation subscriptions in memory.
+// Hub tracks active WebSocket clients, per-user sockets, and room subscriptions in memory.
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[*Client]struct{}
-	rooms   map[uuid.UUID]map[*Client]struct{}
+	mu          sync.RWMutex
+	clients     map[*Client]struct{}
+	userClients map[uuid.UUID]map[*Client]struct{}
+	rooms       map[uuid.UUID]map[*Client]struct{}
 }
 
 // NewHub constructs an empty Connection Hub.
 func NewHub() *Hub {
 	return &Hub{
-		clients: make(map[*Client]struct{}),
-		rooms:   make(map[uuid.UUID]map[*Client]struct{}),
+		clients:     make(map[*Client]struct{}),
+		userClients: make(map[uuid.UUID]map[*Client]struct{}),
+		rooms:       make(map[uuid.UUID]map[*Client]struct{}),
 	}
 }
 
@@ -88,10 +97,18 @@ func (h *Hub) Register(c *Client) {
 	}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
+	if c.UserID != uuid.Nil {
+		uc := h.userClients[c.UserID]
+		if uc == nil {
+			uc = make(map[*Client]struct{})
+			h.userClients[c.UserID] = uc
+		}
+		uc[c] = struct{}{}
+	}
 	h.mu.Unlock()
 }
 
-// Subscribe attaches a registered client to convID and returns the updated subscriber count.
+// Subscribe attaches a registered client to convID without dropping existing subscriptions.
 func (h *Hub) Subscribe(c *Client, convID uuid.UUID) (int, bool) {
 	if c == nil || convID == uuid.Nil {
 		return 0, false
@@ -104,42 +121,50 @@ func (h *Hub) Subscribe(c *Client, convID uuid.UUID) (int, bool) {
 		return 0, false
 	}
 
-	if c.convID != uuid.Nil && c.convID != convID {
-		h.removeFromRoomLocked(c, c.convID)
-	}
-
 	room := h.rooms[convID]
 	if room == nil {
 		room = make(map[*Client]struct{})
 		h.rooms[convID] = room
 	}
 	room[c] = struct{}{}
-	c.convID = convID
+	c.rooms[convID] = struct{}{}
 	return len(room), true
 }
 
-// Unregister removes c from the Hub and closes its send channel exactly once.
-func (h *Hub) Unregister(c *Client) (convID uuid.UUID, onlineCount int, wasSubscribed bool) {
+// Unregister removes c from the Hub, clears all room subscriptions, and closes its send channel once.
+func (h *Hub) Unregister(c *Client) []RoomDrop {
 	if c == nil {
-		return uuid.Nil, 0, false
+		return nil
 	}
 
 	h.mu.Lock()
 	if _, ok := h.clients[c]; !ok {
 		h.mu.Unlock()
-		return uuid.Nil, 0, false
+		return nil
 	}
 	delete(h.clients, c)
 
-	if c.convID != uuid.Nil {
-		convID = c.convID
-		onlineCount = h.removeFromRoomLocked(c, convID)
-		wasSubscribed = true
-		c.convID = uuid.Nil
+	if c.UserID != uuid.Nil {
+		if uc := h.userClients[c.UserID]; uc != nil {
+			delete(uc, c)
+			if len(uc) == 0 {
+				delete(h.userClients, c.UserID)
+			}
+		}
 	}
+
+	var drops []RoomDrop
+	for convID := range c.rooms {
+		remaining := h.removeFromRoomLocked(c, convID)
+		drops = append(drops, RoomDrop{
+			ConversationID: convID,
+			OnlineCount:    remaining,
+		})
+	}
+	clear(c.rooms)
 	c.closeSend()
 	h.mu.Unlock()
-	return convID, onlineCount, wasSubscribed
+	return drops
 }
 
 func (h *Hub) removeFromRoomLocked(c *Client, convID uuid.UUID) int {
@@ -189,6 +214,35 @@ func (h *Hub) Broadcast(convID uuid.UUID, frame []byte) (delivered int, evicted 
 	h.mu.RLock()
 	room := h.rooms[convID]
 	for c := range room {
+		select {
+		case c.send <- frame:
+			delivered++
+		default:
+			evicted = append(evicted, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range evicted {
+		h.evict(c)
+	}
+	return delivered, evicted
+}
+
+// BroadcastToRoomAndUsers delivers frame once per unique active socket subscribed to convID or belonging to any user in userIDs.
+func (h *Hub) BroadcastToRoomAndUsers(convID uuid.UUID, userIDs []uuid.UUID, frame []byte) (delivered int, evicted []*Client) {
+	h.mu.RLock()
+	targets := make(map[*Client]struct{})
+	for c := range h.rooms[convID] {
+		targets[c] = struct{}{}
+	}
+	for _, uid := range userIDs {
+		for c := range h.userClients[uid] {
+			targets[c] = struct{}{}
+		}
+	}
+
+	for c := range targets {
 		select {
 		case c.send <- frame:
 			delivered++

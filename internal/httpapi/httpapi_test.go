@@ -32,9 +32,12 @@ func (f *fakeAuthService) Login(ctx context.Context, username, password string) 
 }
 
 type fakeHistoryStore struct {
-	conv     storage.Conversation
-	messages []storage.Message
-	lastArg  storage.ListMessagesParams
+	conv       storage.Conversation
+	dms        map[string]storage.Conversation
+	members    map[string]bool
+	messages   []storage.Message
+	byConvMsgs map[uuid.UUID][]storage.Message
+	lastArg    storage.ListMessagesParams
 }
 
 func (f *fakeHistoryStore) GetGlobalChat(_ context.Context) (storage.Conversation, error) {
@@ -43,7 +46,51 @@ func (f *fakeHistoryStore) GetGlobalChat(_ context.Context) (storage.Conversatio
 
 func (f *fakeHistoryStore) ListMessages(_ context.Context, params storage.ListMessagesParams) (storage.MessagePage, error) {
 	f.lastArg = params
+	if f.byConvMsgs != nil {
+		if msgs, ok := f.byConvMsgs[params.ConversationID]; ok {
+			return storage.MessagePage{Messages: msgs}, nil
+		}
+	}
 	return storage.MessagePage{Messages: f.messages}, nil
+}
+
+func (f *fakeHistoryStore) GetOrCreateDM(_ context.Context, requesterID uuid.UUID, targetUsername string) (storage.Conversation, error) {
+	if targetUsername == "nobody" {
+		return storage.Conversation{}, storage.ErrNotFound
+	}
+	if targetUsername == "self" {
+		return storage.Conversation{}, storage.ErrInvalidInput
+	}
+	if f.dms != nil {
+		if c, ok := f.dms[targetUsername]; ok {
+			return c, nil
+		}
+	}
+	return storage.Conversation{
+		ID:           uuid.New(),
+		Type:         storage.DMChatType,
+		Name:         "@" + targetUsername,
+		PeerUsername: targetUsername,
+		CreatedAt:    time.Now().UTC(),
+	}, nil
+}
+
+func (f *fakeHistoryStore) IsConversationMember(_ context.Context, conversationID, userID uuid.UUID) (bool, error) {
+	if conversationID == storage.GlobalChatID {
+		return true, nil
+	}
+	if f.members == nil {
+		return false, nil
+	}
+	return f.members[conversationID.String()+":"+userID.String()], nil
+}
+
+func (f *fakeHistoryStore) ListUserConversations(_ context.Context, _ uuid.UUID) ([]storage.Conversation, error) {
+	out := []storage.Conversation{f.conv}
+	for _, dm := range f.dms {
+		out = append(out, dm)
+	}
+	return out, nil
 }
 
 func newTestTokenManager(t *testing.T) *auth.TokenManager {
@@ -247,6 +294,90 @@ func TestProtectedConversationAndMessagesEndpoints(t *testing.T) {
 	// Logs must never leak Bearer JWT token.
 	if strings.Contains(logBuf.String(), jwtToken) {
 		t.Fatalf("Bearer JWT leaked in log output: %s", logBuf.String())
+	}
+}
+
+func TestDMEndpointsAndAuthorization(t *testing.T) {
+	tm := newTestTokenManager(t)
+	aliceID := uuid.New()
+	eveID := uuid.New()
+	aliceToken, _, _ := tm.IssueToken(aliceID, "alice")
+	eveToken, _, _ := tm.IssueToken(eveID, "eve")
+
+	dmID := uuid.New()
+	history := &fakeHistoryStore{
+		conv: storage.Conversation{
+			ID:   storage.GlobalChatID,
+			Type: storage.GlobalChatType,
+			Name: storage.GlobalChatName,
+		},
+		dms: map[string]storage.Conversation{
+			"bob": {
+				ID:           dmID,
+				Type:         storage.DMChatType,
+				Name:         "@bob",
+				PeerUsername: "bob",
+				CreatedAt:    time.Now().UTC(),
+			},
+		},
+		members: map[string]bool{
+			dmID.String() + ":" + aliceID.String(): true,
+		},
+		byConvMsgs: map[uuid.UUID][]storage.Message{
+			dmID: {{ID: 7, ConversationID: dmID, SenderID: aliceID, SenderUsername: "alice", Content: "dm hi"}},
+		},
+	}
+
+	router := NewRouter(Dependencies{
+		Auth:    &fakeAuthService{},
+		History: history,
+		Tokens:  tm,
+		Logger:  slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+	})
+
+	// POST /v1/dms -> 200
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/dms", strings.NewReader(`{"username":"bob"}`))
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), dmID.String()) {
+		t.Fatalf("POST /v1/dms = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// POST /v1/dms unknown user -> 404
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/dms", strings.NewReader(`{"username":"nobody"}`))
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown DM status = %d, want 404", rec.Code)
+	}
+
+	// GET /v1/conversations -> returns global + dm
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/v1/conversations", nil)
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"peer_username":"bob"`) {
+		t.Fatalf("GET /v1/conversations = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Member reads DM messages -> 200
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/v1/conversations/"+dmID.String()+"/messages", nil)
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dm hi"`) {
+		t.Fatalf("authorized DM history = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Non-member Eve blocked -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/v1/conversations/"+dmID.String()+"/messages", nil)
+	req.Header.Set("Authorization", "Bearer "+eveToken)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-member DM history = %d, want 403", rec.Code)
 	}
 }
 

@@ -13,14 +13,23 @@ import (
 )
 
 type fakeMessageStore struct {
-	nextID int64
-	byKey  map[string]storage.Message
+	nextID  int64
+	members map[string]bool
+	byKey   map[string]storage.Message
 }
 
 func newFakeMessageStore() *fakeMessageStore {
 	return &fakeMessageStore{
-		byKey: make(map[string]storage.Message),
+		members: make(map[string]bool),
+		byKey:   make(map[string]storage.Message),
 	}
+}
+
+func (f *fakeMessageStore) IsConversationMember(_ context.Context, convID, userID uuid.UUID) (bool, error) {
+	if convID == storage.GlobalChatID {
+		return true, nil
+	}
+	return f.members[convID.String()+":"+userID.String()], nil
 }
 
 func (f *fakeMessageStore) CreateMessageIdempotent(_ context.Context, convID, senderID, clientMsgID uuid.UUID, content string) (storage.Message, bool, error) {
@@ -63,7 +72,7 @@ func TestValidateTextMessage(t *testing.T) {
 		content string
 		wantErr error
 	}{
-		{"wrong conversation", uuid.New(), validClientID, "hi", ErrForbiddenConversation},
+		{"nil conversation", uuid.Nil, validClientID, "hi", ErrForbiddenConversation},
 		{"nil client_msg_id", storage.GlobalChatID, uuid.Nil, "hi", ErrInvalidClientMsgID},
 		{"empty", storage.GlobalChatID, validClientID, "   \t\n ", ErrEmptyMessage},
 		{"too long", storage.GlobalChatID, validClientID, strings.Repeat("a", MaxMessageRunes+1), ErrMessageTooLong},
@@ -79,19 +88,34 @@ func TestValidateTextMessage(t *testing.T) {
 	}
 }
 
-func TestServiceSendMessageIdempotency(t *testing.T) {
-	svc := NewService(newFakeMessageStore())
+func TestServiceSendMessageIdempotencyAndMembership(t *testing.T) {
+	store := newFakeMessageStore()
+	svc := NewService(store)
 	ctx := context.Background()
-	senderID := uuid.New()
-	clientMsgID := uuid.New()
+	aliceID := uuid.New()
+	eveID := uuid.New()
+	dmID := uuid.New()
+	store.members[dmID.String()+":"+aliceID.String()] = true
 
-	first, err := svc.SendMessage(ctx, senderID, storage.GlobalChatID, clientMsgID, "hello world")
+	clientMsgID := uuid.New()
+	first, err := svc.SendMessage(ctx, aliceID, storage.GlobalChatID, clientMsgID, "hello world")
 	if err != nil || !first.Created || first.Message.ID != 1 {
 		t.Fatalf("first send = (%+v, %v), want Created=true ID=1", first, err)
 	}
 
-	retry, err := svc.SendMessage(ctx, senderID, storage.GlobalChatID, clientMsgID, "hello world")
+	retry, err := svc.SendMessage(ctx, aliceID, storage.GlobalChatID, clientMsgID, "hello world")
 	if err != nil || retry.Created || retry.Message.ID != 1 {
 		t.Fatalf("retry send = (%+v, %v), want Created=false ID=1", retry, err)
+	}
+
+	// Authorized DM member succeeds.
+	dmMsg, err := svc.SendMessage(ctx, aliceID, dmID, uuid.New(), "private hello")
+	if err != nil || !dmMsg.Created || dmMsg.Message.ConversationID != dmID {
+		t.Fatalf("dm send = (%+v, %v)", dmMsg, err)
+	}
+
+	// Non-member rejected.
+	if _, err := svc.SendMessage(ctx, eveID, dmID, uuid.New(), "sneak in"); !errors.Is(err, ErrForbiddenConversation) {
+		t.Fatalf("non-member dm send = %v, want ErrForbiddenConversation", err)
 	}
 }

@@ -91,15 +91,52 @@ func TestHubSubscribeBroadcastAndSlowClientEviction(t *testing.T) {
 		t.Fatalf("OnlineCount = %d, want 1 after slow client eviction", hub.OnlineCount(convID))
 	}
 
-	// Idempotent second Unregister must not panic or report subscribed.
-	if _, _, wasSub := hub.Unregister(slow); wasSub {
-		t.Fatal("expected duplicate Unregister to be a no-op")
+	// Idempotent second Unregister must not panic or report drops.
+	if drops := hub.Unregister(slow); len(drops) != 0 {
+		t.Fatalf("expected duplicate Unregister to return nil, got %+v", drops)
 	}
 
 	// Fast client unregisters cleanly.
-	gotConv, remaining, wasSub := hub.Unregister(fast)
-	if !wasSub || gotConv != convID || remaining != 0 {
-		t.Fatalf("Unregister fast = (%s, %d, %v), want (%s, 0, true)", gotConv, remaining, wasSub, convID)
+	drops := hub.Unregister(fast)
+	if len(drops) != 1 || drops[0].ConversationID != convID || drops[0].OnlineCount != 0 {
+		t.Fatalf("Unregister fast = %+v, want [{%s 0}]", drops, convID)
+	}
+}
+
+func TestHubMultiRoomAndUserDeliveryDeduplication(t *testing.T) {
+	hub := NewHub()
+	globalID := uuid.New()
+	dmID := uuid.New()
+
+	aliceID := uuid.New()
+	bobID := uuid.New()
+	eveID := uuid.New()
+
+	alice := NewClient(aliceID, "alice", &mockFrameConn{}, 4)
+	bob := NewClient(bobID, "bob", &mockFrameConn{}, 4)
+	eve := NewClient(eveID, "eve", &mockFrameConn{}, 4)
+
+	hub.Register(alice)
+	hub.Register(bob)
+	hub.Register(eve)
+
+	// Everyone subscribes to Global Chat; only Alice subscribes to DM so far.
+	hub.Subscribe(alice, globalID)
+	hub.Subscribe(bob, globalID)
+	hub.Subscribe(eve, globalID)
+	hub.Subscribe(alice, dmID)
+
+	if hub.OnlineCount(globalID) != 3 || hub.OnlineCount(dmID) != 1 {
+		t.Fatalf("unexpected online counts: global=%d dm=%d", hub.OnlineCount(globalID), hub.OnlineCount(dmID))
+	}
+
+	// Deliver DM frame to dmID room + {aliceID, bobID}: Alice gets 1 copy (deduped), Bob gets 1 copy, Eve gets 0.
+	delivered, evicted := hub.BroadcastToRoomAndUsers(dmID, []uuid.UUID{aliceID, bobID}, []byte(`{"dm":1}`))
+	if delivered != 2 || len(evicted) != 0 {
+		t.Fatalf("BroadcastToRoomAndUsers = (%d, %v), want (2, [])", delivered, evicted)
+	}
+	if len(alice.send) != 1 || len(bob.send) != 1 || len(eve.send) != 0 {
+		t.Fatalf("unexpected queue depths: alice=%d bob=%d eve=%d", len(alice.send), len(bob.send), len(eve.send))
 	}
 }
 

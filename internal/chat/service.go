@@ -11,12 +11,12 @@ import (
 	"github.com/mayankdev-oss/termix/internal/storage"
 )
 
-// MaxMessageRunes enforces the backend Global Chat text length limit.
+// MaxMessageRunes enforces the backend chat text length limit.
 const MaxMessageRunes = 2000
 
 var (
-	// ErrForbiddenConversation indicates a target conversation other than Global Chat.
-	ErrForbiddenConversation = errors.New("only Global Chat is supported")
+	// ErrForbiddenConversation indicates the user is not permitted in the target conversation.
+	ErrForbiddenConversation = errors.New("not a member of conversation")
 	// ErrInvalidClientMsgID indicates a missing or nil client_msg_id UUID.
 	ErrInvalidClientMsgID = errors.New("client_msg_id must be a valid non-nil UUID")
 	// ErrEmptyMessage indicates empty or whitespace-only text content.
@@ -27,8 +27,9 @@ var (
 	ErrInvalidUTF8 = errors.New("message content must be valid UTF-8")
 )
 
-// MessageStore defines idempotent message persistence operations needed by Service.
+// MessageStore defines membership checks and idempotent message persistence needed by Service.
 type MessageStore interface {
+	IsConversationMember(ctx context.Context, conversationID, userID uuid.UUID) (bool, error)
 	CreateMessageIdempotent(ctx context.Context, conversationID, senderID, clientMsgID uuid.UUID, content string) (storage.Message, bool, error)
 }
 
@@ -38,19 +39,19 @@ type SendResult struct {
 	Created bool
 }
 
-// Service validates and persists text-only Global Chat messages.
+// Service validates and persists text-only messages across Global Chat and authorized DMs.
 type Service struct {
 	store MessageStore
 }
 
-// NewService constructs a Global Chat domain Service.
+// NewService constructs a chat domain Service.
 func NewService(store MessageStore) *Service {
 	return &Service{store: store}
 }
 
-// ValidateTextMessage enforces Global Chat scope, non-nil client_msg_id, UTF-8 validity, and 1..2000 rune length.
+// ValidateTextMessage enforces non-nil conversation/client IDs, UTF-8 validity, and 1..2000 rune length.
 func ValidateTextMessage(conversationID, clientMsgID uuid.UUID, rawContent string) (string, error) {
-	if conversationID != storage.GlobalChatID {
+	if conversationID == uuid.Nil {
 		return "", ErrForbiddenConversation
 	}
 	if clientMsgID == uuid.Nil {
@@ -70,7 +71,7 @@ func ValidateTextMessage(conversationID, clientMsgID uuid.UUID, rawContent strin
 	return trimmed, nil
 }
 
-// SendMessage validates a text message and stores it idempotently.
+// SendMessage validates membership and text content, then persists the message idempotently.
 func (s *Service) SendMessage(ctx context.Context, senderID, conversationID, clientMsgID uuid.UUID, rawContent string) (SendResult, error) {
 	if senderID == uuid.Nil {
 		return SendResult{}, errors.New("sender_id is required")
@@ -79,6 +80,14 @@ func (s *Service) SendMessage(ctx context.Context, senderID, conversationID, cli
 	content, err := ValidateTextMessage(conversationID, clientMsgID, rawContent)
 	if err != nil {
 		return SendResult{}, err
+	}
+
+	allowed, err := s.store.IsConversationMember(ctx, conversationID, senderID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if !allowed {
+		return SendResult{}, ErrForbiddenConversation
 	}
 
 	msg, created, err := s.store.CreateMessageIdempotent(ctx, conversationID, senderID, clientMsgID, content)
