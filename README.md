@@ -53,7 +53,7 @@ make build-cli    # builds pure-Go CLI only
 
 ## Controls & Commands
 
-- **Auth Screen:** `Tab` next field · `Enter` submit · `Ctrl+T` toggle Login / Register · `Esc` / `Ctrl+C` quit
+- **Auth Screen (defaults to Create Account on first run):** `Tab` next field · `Enter` submit · `Ctrl+T` toggle Create Account / Sign In · `Esc` / `Ctrl+C` quit
 - **Chat Screen:** `Enter` send message · `PgUp` / `PgDn` (or `Ctrl+U` / `Ctrl+D`) scroll · `/logout` clear session & return to login · `/quit` / `Esc` / `Ctrl+C` exit
 
 ## Testing & Verification

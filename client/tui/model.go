@@ -167,6 +167,7 @@ func NewModel(cfg Config) Model {
 		wsFactory:  cfg.WSFactory,
 		theme:      defaultTheme(),
 		screen:     screenAuth,
+		authMode:   modeRegister,
 		userInput:  userIn,
 		passInput:  passIn,
 		composer:   comp,
@@ -569,11 +570,11 @@ func (m Model) View() string {
 }
 
 func (m Model) viewAuth() string {
-	heading := "Sign In to Termix"
-	modeHint := "Ctrl+T: switch to Register"
+	regTab := m.theme.tabInactive.Render("Create Account")
+	loginTab := m.theme.tabActive.Render("[ Sign In ]")
 	if m.authMode == modeRegister {
-		heading = "Create Termix Account"
-		modeHint = "Ctrl+T: switch to Login"
+		regTab = m.theme.tabActive.Render("[ Create Account ]")
+		loginTab = m.theme.tabInactive.Render("Sign In")
 	}
 
 	serverLine := ""
@@ -587,7 +588,7 @@ func (m Model) viewAuth() string {
 	if serverLine != "" {
 		b.WriteString(serverLine + "\n")
 	}
-	b.WriteString("\n" + m.theme.title.Render(heading) + "\n\n")
+	b.WriteString("\n" + regTab + "  " + loginTab + "\n\n")
 	b.WriteString("Username\n" + m.userInput.View() + "\n\n")
 	b.WriteString("Password\n" + m.passInput.View() + "\n\n")
 
@@ -597,7 +598,7 @@ func (m Model) viewAuth() string {
 		b.WriteString(m.theme.errorText.Render("Error: "+m.authErr) + "\n\n")
 	}
 
-	b.WriteString(m.theme.hint.Render("Tab: next field  |  Enter: submit  |  " + modeHint + "  |  Esc: quit"))
+	b.WriteString(m.theme.hint.Render("Tab: next field  |  Enter: submit  |  Ctrl+T: switch mode  |  Esc: quit"))
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.theme.box.Render(b.String()))
 }
 

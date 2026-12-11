@@ -88,12 +88,22 @@ func (f *fakeWS) SendText(_ context.Context, content string) (uuid.UUID, error) 
 	return uuid.New(), nil
 }
 
-func TestAuthModeToggleAndLoginTransition(t *testing.T) {
+func TestAuthModeToggleAndRegisterLoginTransition(t *testing.T) {
 	userID := uuid.New()
 	store := &fakeStore{}
 	fws := newFakeWS()
 	rest := &fakeREST{
 		baseURL: "http://localhost:8080",
+		regFn: func(_ context.Context, username, password string) (api.AuthResponse, error) {
+			if password != "secret123" {
+				return api.AuthResponse{}, errors.New("invalid input")
+			}
+			return api.AuthResponse{
+				User:        api.User{ID: userID, Username: username, CreatedAt: time.Now().UTC()},
+				AccessToken: "jwt-reg",
+				ExpiresIn:   3600,
+			}, nil
+		},
 		loginFn: func(_ context.Context, username, password string) (api.AuthResponse, error) {
 			if password != "secret123" {
 				return api.AuthResponse{}, errors.New("invalid credentials")
@@ -114,24 +124,25 @@ func TestAuthModeToggleAndLoginTransition(t *testing.T) {
 		},
 	})
 
-	if m.screen != screenAuth || m.authMode != modeLogin {
-		t.Fatalf("unexpected initial state: screen=%v mode=%v", m.screen, m.authMode)
+	// First-run defaults to Create Account so new users just enter username & password.
+	if m.screen != screenAuth || m.authMode != modeRegister || !strings.Contains(m.View(), "[ Create Account ]") {
+		t.Fatalf("unexpected initial state: screen=%v mode=%v view=%s", m.screen, m.authMode, m.View())
 	}
 
-	// Toggle Login <-> Register with Ctrl+T.
+	// Toggle Create Account <-> Sign In with Ctrl+T.
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
 	m = updated.(Model)
-	if m.authMode != modeRegister || !strings.Contains(m.View(), "Create Termix Account") {
-		t.Fatalf("expected Register view after Ctrl+T")
+	if m.authMode != modeLogin || !strings.Contains(m.View(), "[ Sign In ]") {
+		t.Fatalf("expected Sign In tab active after Ctrl+T")
 	}
 
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
 	m = updated.(Model)
-	if m.authMode != modeLogin {
-		t.Fatalf("expected Login mode after second Ctrl+T")
+	if m.authMode != modeRegister {
+		t.Fatalf("expected Register mode after second Ctrl+T")
 	}
 
-	// Type username -> Tab -> password -> Enter.
+	// Type username -> Tab -> password -> Enter (registers user and enters chat).
 	m.userInput.SetValue("alice")
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = updated.(Model)
@@ -148,8 +159,8 @@ func TestAuthModeToggleAndLoginTransition(t *testing.T) {
 	if m.screen != screenChat || m.session == nil || m.session.Username != "alice" {
 		t.Fatalf("expected screenChat with alice session, got screen=%v sess=%+v", m.screen, m.session)
 	}
-	if store.saved == nil || store.saved.AccessToken != "jwt-123" {
-		t.Fatalf("expected session saved to store, got %+v", store.saved)
+	if store.saved == nil || store.saved.AccessToken != "jwt-reg" {
+		t.Fatalf("expected registered session saved to store, got %+v", store.saved)
 	}
 	if nextCmd == nil {
 		t.Fatal("expected WS startup command after auth success")

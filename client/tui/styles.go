@@ -15,6 +15,8 @@ type theme struct {
 	selfUser    lipgloss.Style
 	otherUser   lipgloss.Style
 	divider     lipgloss.Style
+	tabActive   lipgloss.Style
+	tabInactive lipgloss.Style
 }
 
 func defaultTheme() theme {
@@ -54,5 +56,13 @@ func defaultTheme() theme {
 			Foreground(lipgloss.Color("111")),
 		divider: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("238")),
+		tabActive: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("232")).
+			Background(lipgloss.Color("86")).
+			Padding(0, 1),
+		tabInactive: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("245")).
+			Padding(0, 1),
 	}
 }
